@@ -1,709 +1,360 @@
-"""Compose a flavor: copy an Omarchy tree, apply the recipe, write a report.
-
-Every transform checks its target before acting. A transform whose target is
-gone is reported *stale* and skipped; the rest of the flavor still applies. A
-transform that applied but whose upstream counterpart changed, or that leaves
-something unanswered, is reported *drift*. A required transform that cannot
-apply fails the whole composition.
-"""
-
-import datetime
-import hashlib
-import json
-import os
-import re
-import shutil
-import subprocess
+import datetime, hashlib, json, os, re, shutil, subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-
-from . import ipc, lua, tiers
-from .recipe import Recipe, RecipeError
-
-REPORT_DIR = ".flavor"
-WRAPPED_DIR = "bin/.flavor"
-FLAVOR_LUA = "default/hypr/flavor.lua"
-# Locked transforms: loaded at the end of toggles.lua, which Omarchy's
-# hyprland.lua requires after the user's own files, so they win.
-LOCKED_LUA = "default/hypr/flavor-locked.lua"
-LOCKED_ENTRY = "default/hypr/toggles.lua"
-# over_theme transforms: loaded right after the theme's Hyprland settings and
-# before the user's own files, so they win over the theme but not the user.
-OVER_THEME_LUA = "default/hypr/flavor-over-theme.lua"
-THEME_ANCHOR = 'require_optional.module("omarchy.current.theme.hyprland")'
-USER_SYNC = "/usr/lib/umami/bin/umami user-sync"
-FLAVOR_PLUGINS = "shell/plugins/flavor"
-PRIVILEGED_MARKER = "omarchy_security_require_source_root"
-# flavor.lua goes after Omarchy's defaults and before the theme's and the
-# user's overrides: before the theme line where there is one (4.5 and edge),
-# else before software rendering.
-LUA_HOOK_ANCHORS = ('require_optional.module("omarchy.current.theme.hyprland")', 'require("default.hypr.software-rendering")')
-
-
-class Stale(Exception):
-  """The transform's target is gone; skip it."""
-
-
+from . import ipc, lua, tiers, ui
+from .recipe import Recipe, RecipeError, require
+REPORT_DIR, WRAPPED_DIR, FLAVOR_PLUGINS = ".flavor", "bin/.flavor", "shell/plugins/flavor"
+FLAVOR_LUA, LOCKED_LUA, LOCKED_ENTRY = "default/hypr/flavor.lua", "default/hypr/flavor-locked.lua", "default/hypr/toggles.lua"
+OVER_THEME_LUA, THEME_ANCHOR = "default/hypr/flavor-over-theme.lua", 'require_optional.module("omarchy.current.theme.hyprland")'
+USER_SYNC, PRIVILEGED_MARKER, LIVE_TREE = "/usr/lib/umami/bin/umami user-sync", "omarchy_security_require_source_root", "/var/lib/umami/tree"
+LUA_HOOK_ANCHORS = (THEME_ANCHOR, 'require("default.hypr.software-rendering")')
+_NOT_STOCK = lambda old, var="OMARCHY_PATH": (old, old.replace('"/usr/share/omarchy"', f'"/usr/share/omarchy" && ${var} != "{{tree}}"'))
+_KEEP_TREE = lambda line: (f"  {line}\n", f'  [[ $OMARCHY_PATH == "{{tree}}" ]] || {line}\n')
+BUILTIN_PATCHES = [
+    ("bin/omarchy-channel-set", "switching channel keeps the flavor", True, *_NOT_STOCK('if [[ -z $dev_checkout && $OMARCHY_PATH != "/usr/share/omarchy" ]]; then')),
+    ("bin/omarchy-channel-set", "switching channel doesn't point Omarchy back at stock", True, *_KEEP_TREE("omarchy-dev-unlink --no-reboot")),
+    ("bin/omarchy-channel-set", "the update after a switch runs from the flavor", True, *_KEEP_TREE("export OMARCHY_PATH=/usr/share/omarchy")),
+    ("bin/omarchy-channel-current", "the channel reads stable or edge, not dev", True, *_NOT_STOCK('if [[ $OMARCHY_PATH != "/usr/share/omarchy" ]]; then')),
+    ("bin/omarchy-version", "the version reads the package's, not dev", True, *_NOT_STOCK('if [[ $omarchy_path != "/usr/share/omarchy" ]]; then', "omarchy_path")),
+    ("bin/omarchy-version-branch", "no dev branch is reported", True, *_NOT_STOCK('[[ $omarchy_path != "/usr/share/omarchy" ]] || exit 1', "omarchy_path")),
+    ("bin/omarchy-update-dev", "omarchy update doesn't treat the tree as a checkout", True, *_NOT_STOCK('[[ $OMARCHY_PATH != "/usr/share/omarchy" ]] || exit 0')),
+    ("bin/omarchy-plugin-enable", "a plugin the flavor removed says so", False, "  fail \"plugin '$id' is not known; run: omarchy-shell shell rescanPlugins\"",
+     '  grep -qxF -- "$id" "{tree}/.flavor/removed" 2>/dev/null &&\n'
+     '    fail "plugin \'$id\' is not available: this machine\'s flavor removes it (see: umami status)"\n'
+     '  fail "plugin \'$id\' is not known; run: omarchy-shell shell rescanPlugins"'),
+]
+class Stale(Exception): pass
+def _need(ok, message: str):
+  if not ok: raise Stale(message)
 @dataclass
 class Result:
   id: str
   type: str
   required: bool
-  status: str = "applied"  # applied | drift | stale | failed
+  status: str = "applied"
   detail: str = ""
   warnings: list = field(default_factory=list)
   changed: list = field(default_factory=list)
   locked: bool = False
   over_theme: bool = False
   what: str = ""
-
-
-def describe(t) -> str:
-  """A transform in a few words, for people reading a report."""
-  o = t.options
-  short = lambda v, n=48: v if len(v) <= n else v[:n - 1] + "…"
-  if t.type == "lua.set":
-    return f"{o.get('path')} = {lua.literal(o.get('value'))}"
-  if t.type == "bind.remove":
-    return f"unbind {o.get('keys')}"
-  if t.type in ("bind.add", "bind.replace"):
-    return f"{o.get('keys')}: {short(str(o.get('description') or ''), 36)}"
-  if t.type == "diff":
-    sources = o.get("sources") or [o.get("source")]
-    return short(str(sources[0])) + (f" (+{len(sources) - 1} fallback)" if len(sources) > 1 else "")
-  if t.type == "patch":
-    return f"edit {o.get('file')}"
-  if t.type in ("file.add", "file.remove"):
-    return f"{'add' if t.type == 'file.add' else 'remove'} {o.get('path')}"
-  if t.type in ("command.wrap", "command.replace"):
-    return f"{t.type.split('.')[1]} {o.get('command')}"
-  if t.type == "shell.plugins.remove":
-    return "remove " + ", ".join(o.get("ids") or [])
-  if t.type == "plugin.hypr":
-    return f"{o.get('plugin')}'s {o.get('file')}"
-  if t.type == "window.rule":
-    match = " ".join(f"{k} {v}" for k, v in (o.get("match") or {}).items())
-    rules = ", ".join(k if v is True else f"{k} {lua.literal(v)}" for k, v in (o.get("rules") or {}).items())
-    return short(f"{match}: {rules}", 60)
-  if t.type == "lua":
-    return short(str(o.get("source") or "inline Lua"))
-  return short(str(o.get("source") or o.get("plugin") or ""))
-
-
-def sha256(path: Path) -> str:
-  return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
+def describe(transform) -> str:
+  opts = transform.options
+  short = lambda val, limit=48: val if len(val) <= limit else val[:limit - 1] + "…"
+  srcs = opts.get("sources") or [opts.get("source")]
+  rule_fmt = lambda: " ".join(f"{k} {v}" for k, v in (opts.get("match") or {}).items()) + ": " + ", ".join(
+      k if v is True else f"{k} {lua.literal(v)}" for k, v in (opts.get("rules") or {}).items())
+  bind_fmt = lambda: f"{opts.get('keys')}: {short(str(opts.get('description') or ''), 36)}"
+  return {
+      "diff": lambda: short(str(srcs[0])) + (f" (+{len(srcs) - 1} fallback)" if len(srcs) > 1 else ""),
+      "window.rule": lambda: short(rule_fmt(), 60),
+      "lua.set": lambda: f"{opts.get('path')} = {lua.literal(opts.get('value'))}", "bind.remove": lambda: f"unbind {opts.get('keys')}",
+      "bind.add": bind_fmt, "bind.replace": bind_fmt,
+      "patch": lambda: f"edit {opts.get('file')}", "file.add": lambda: f"add {opts.get('path')}", "file.remove": lambda: f"remove {opts.get('path')}",
+      "command.wrap": lambda: f"wrap {opts.get('command')}", "command.replace": lambda: f"replace {opts.get('command')}",
+      "shell.plugins.remove": lambda: "remove " + ", ".join(opts.get("ids") or []), "plugin.hypr": lambda: f"{opts.get('plugin')}'s {opts.get('file')}",
+      "lua": lambda: short(str(opts.get("source") or "inline Lua")),
+  }.get(transform.type, lambda: short(str(opts.get("source") or opts.get("plugin") or "")))()
+def sha256(path: Path) -> str: return hashlib.sha256(path.read_bytes()).hexdigest()
 def copy_tree(source: Path, dest: Path):
-  """Copy with real files, never symlinks out of the tree: Omarchy's
-  privileged commands resolve their own path and refuse to run unless it is
-  $OMARCHY_PATH/bin/<name>, and the packaged bin/ is all links to /usr/bin.
-  Reflinks make the copy nearly free on btrfs."""
-  subprocess.run(
-      ["cp", "-rL", "--preserve=mode,timestamps", "--reflink=auto", f"{source}/.", str(dest)],
-      check=True,
-  )
-
-
+  require(source.is_dir(), f"source directory not found: {source}")
+  try: subprocess.run(["cp", "-rL", "--preserve=mode,timestamps", "--reflink=auto", f"{source}/.", str(dest)], check=True, capture_output=True, text=True)
+  except subprocess.CalledProcessError as error: raise RecipeError(f"cannot copy {source}: {(error.stderr or error.stdout or str(error)).strip()}") from error
 class Composer:
+  LIVE_TREE, BUILTIN_PATCHES = LIVE_TREE, BUILTIN_PATCHES
   def __init__(self, recipe: Recipe, source: Path, dest: Path):
-    self.recipe = recipe
-    self.source = Path(source).resolve()
-    self.dest = Path(dest).resolve()
-    self.results = []
-    self.lua_chunks = []
-    self.lua_owners = []
-    self.locked_chunks = []
-    self.locked_owners = []
-    self.over_theme_chunks = []
-    self.over_theme_owners = []
-
-  # ------------------------------------------------------------- helpers
-
+    self.recipe, self.source, self.dest = recipe, Path(source).resolve(), Path(dest).resolve()
+    self.results, self.unbound_keys, self.added_keys = [], set(), {}
+    self._lua = {"default": ([], []), "locked": ([], []), "over_theme": ([], [])}
   def inside(self, relative: str) -> Path:
     path = (self.dest / relative).resolve()
-    if not path.is_relative_to(self.dest) or path == self.dest:
-      raise RecipeError(f"path escapes the tree: {relative}")
+    require(path.is_relative_to(self.dest) and path != self.dest, f"path escapes the tree: {relative}")
     return path
-
-  def rel(self, path: Path) -> str:
-    return str(path.relative_to(self.dest))
-
+  def rel(self, path: Path) -> str: return str(path.relative_to(self.dest))
+  def resolve_file(self, name: str) -> Path:
+    source = self.recipe.resolve_source(name)
+    require(source.is_file(), f"source not found: {name}")
+    return source
   def command(self, name: str) -> Path:
-    if not re.fullmatch(r"omarchy-[A-Za-z0-9._-]+", name):
-      raise RecipeError(f"not an omarchy command name: {name!r}")
+    require(re.fullmatch(r"omarchy-[A-Za-z0-9._-]+", name), f"not an omarchy command name: {name!r}")
     path = self.dest / "bin" / name
-    if not path.is_file():
-      raise Stale(f"command {name} no longer exists upstream")
+    _need(path.is_file(), f"command {name} no longer exists upstream")
     return path
-
   def check_upstream_hash(self, path: Path, expected, result: Result):
-    if not expected:
-      result.warnings.append(f"no upstream_sha256 recorded for {self.rel(path)}; upstream changes to it won't be detected")
-      return
-    actual = sha256(self.source / self.rel(path))
-    if actual != expected:
+    if not expected: result.warnings.append(f"no upstream_sha256 recorded for {self.rel(path)}; upstream changes to it won't be detected")
+    elif (actual := sha256(self.source / self.rel(path))) != expected:
       result.status = "drift"
       result.warnings.append(f"{self.rel(path)} changed upstream (sha256 {actual[:12]}, recipe expects {expected[:12]})")
-
-  # ----------------------------------------------------------- transforms
-
-  def t_file_add(self, t, r):
-    target = self.inside(t.get("path"))
-    source = self.recipe.resolve_source(t.get("source"))
-    if not source.is_file():
-      raise RecipeError(f"source not found: {t.get('source')}")
-    if target.exists():
-      self.check_upstream_hash(target, t.get("upstream_sha256"), r)
+  def t_file_add(self, transform, result):
+    target, source = self.inside(transform.get("path")), self.resolve_file(transform.get("source"))
+    if (self.source / self.rel(target)).is_file(): self.check_upstream_hash(target, transform.get("upstream_sha256"), result)
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(source, target)
-    if "mode" in t.options:
-      target.chmod(int(str(t.get("mode")), 8))
-    r.changed.append(self.rel(target))
-
-  def t_file_remove(self, t, r):
-    target = self.inside(t.get("path"))
-    if not target.exists():
-      raise Stale(f"{t.get('path')} no longer exists upstream")
-    if target.is_dir():
-      shutil.rmtree(target)
-    else:
-      target.unlink()
-    r.changed.append(self.rel(target))
-
-  def t_patch(self, t, r):
-    target = self.inside(t.get("file"))
-    if not target.is_file():
-      raise Stale(f"{t.get('file')} no longer exists upstream")
-    text = target.read_text()
-    anchor = t.get("anchor")
-    count = text.count(anchor)
-    if count != 1:
-      raise Stale(f"anchor found {count} times in {t.get('file')} (needs exactly 1)")
-    if "insert_before" in t.options:
-      text = text.replace(anchor, t.get("insert_before") + anchor)
-    elif "insert_after" in t.options:
-      text = text.replace(anchor, anchor + t.get("insert_after"))
-    else:
-      text = text.replace(anchor, t.get("replace_with"))
-    target.write_text(text)
-    r.changed.append(self.rel(target))
-
-  def t_diff(self, t, r):
-    """Apply a unified diff (`git diff` output, paths a/ and b/) to the
-    tree. One that no longer applies cleanly is stale, as a whole: a
-    change carried as a diff, such as an open pull request, is all or
-    nothing.
-
-    `sources` lists alternatives, tried in order, and the first that
-    applies cleanly is used: the same change made for each Omarchy line
-    it has to land on (the development branch and a stable release, say).
-    """
-    names = t.get("sources") or [t.get("source")]
-    # The tree is not a repository; keep git from finding one above it.
+    if (mode := transform.get("mode")) is not None: target.chmod(int(mode, 8))
+    result.changed.append(self.rel(target))
+  def t_file_remove(self, transform, result):
+    target = self.inside(transform.get("path"))
+    _need(target.exists(), f"{transform.get('path')} no longer exists upstream")
+    shutil.rmtree(target) if target.is_dir() else target.unlink()
+    result.changed.append(self.rel(target))
+  def t_patch(self, transform, result):
+    target = self.inside(transform.get("file"))
+    _need(target.is_file(), f"{transform.get('file')} no longer exists upstream")
+    text, anchor = target.read_text(), transform.get("anchor")
+    _need(text.count(anchor) == 1, f"anchor found {text.count(anchor)} times in {transform.get('file')} (needs exactly 1)")
+    edits = {"insert_before": lambda val: val + anchor, "insert_after": lambda val: anchor + val, "replace_with": lambda val: val}
+    target.write_text(text.replace(anchor, next(fn(transform.get(k)) for k, fn in edits.items() if k in transform.options)))
+    result.changed.append(self.rel(target))
+  def t_diff(self, transform, result):
+    names, reasons = transform.get("sources") or [transform.get("source")], []
     env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(self.dest.resolve().parent)}
-    base = ["git", "apply", f"-p{int(t.get('strip', 1))}", "--whitespace=nowarn"]
-    reasons = []
+    base = ["git", "apply", f"-p{int(transform.get('strip', 1))}", "--whitespace=nowarn"]
+    git_apply = lambda args, check=False: subprocess.run(base + args, cwd=self.dest, env=env, capture_output=True, text=True, check=check)
     for name in names:
-      source = self.recipe.resolve_source(name)
-      if not source.is_file():
-        raise RecipeError(f"source not found: {name}")
-      check = subprocess.run(base + ["--check", str(source)], cwd=self.dest, env=env, capture_output=True, text=True)
-      if check.returncode != 0:
-        first = next((line for line in check.stderr.splitlines() if line.startswith("error:")), check.stderr.strip())
-        reasons.append(f"{name}: {first.removeprefix('error: ')}")
+      src = str(self.resolve_file(name))
+      if (check := git_apply(["--check", src])).returncode != 0:
+        reasons.append(f"{name}: {next((line for line in check.stderr.splitlines() if line.startswith('error:')), check.stderr.strip()).removeprefix('error: ')}")
         continue
-      stat = subprocess.run(base + ["--numstat", "-z", str(source)], cwd=self.dest, env=env, capture_output=True, text=True, check=True)
-      subprocess.run(base + [str(source)], cwd=self.dest, env=env, capture_output=True, text=True, check=True)
-      for entry in stat.stdout.split("\0"):
-        if entry.strip():
-          r.changed.append(entry.split("\t", 2)[-1])
-      if len(names) > 1:
-        r.warnings.append(f"applied {name}")
+      stat = git_apply(["--numstat", "-z", src], check=True)
+      git_apply([src], check=True)
+      result.changed.extend(entry.split("\t", 2)[-1] for entry in stat.stdout.split("\0") if entry.strip())
+      if len(names) > 1: result.warnings.append(f"applied {name}")
       return
     raise Stale("no longer applies: " + "; ".join(reasons))
-
-  def t_lua(self, t, r):
-    """Raw Lua for flavor.lua, for what has no structured transform (a
-    plugin's own binding snippet, say). It runs in Hyprland's config
-    after Omarchy's defaults; an error in it would stop the rest of the
-    config, so wrap anything that can fail in pcall."""
-    if "source" in t.options:
-      source = self.recipe.resolve_source(t.get("source"))
-      if not source.is_file():
-        raise RecipeError(f"source not found: {t.get('source')}")
-      code = source.read_text().strip("\n")
-    else:
-      code = str(t.get("code")).strip("\n")
-    if not code:
-      raise RecipeError("lua needs code")
-    self.add_lua(t, "lua", code, r)
-
-  def t_plugin_hypr(self, t, r):
-    """Load a Hyprland Lua file one of the recipe's plugins ships, from
-    the user's install of it (plugins are per user, never in the tree).
-    A user who declined the plugin, or hasn't decided yet, has no such
-    file, and nothing happens. pcall keeps an error in the plugin's file
-    from stopping the rest of the config."""
-    path = f"/.config/omarchy/plugins/{t.get('plugin')}/{t.get('file')}"
-    code = (
-        "do\n"
-        f'  local file = (os.getenv("HOME") or "") .. {lua.literal(path)}\n'
-        '  local handle = io.open(file, "r")\n'
-        "  if handle then\n"
-        "    handle:close()\n"
-        "    pcall(dofile, file)\n"
-        "  end\n"
-        "end"
-    )
-    self.add_lua(t, f"{t.get('plugin')}'s {t.get('file')}, if installed", code, r)
-
-  def t_lua_set(self, t, r):
-    try:
-      table = lua.nested(t.get("path"), t.get("value"))
-      chunk = f"hl.config({lua.literal(table)})"
-    except ValueError as error:
-      raise RecipeError(str(error)) from error
-    leaf = t.get("path").split(".")[-1]
-    hypr = self.dest / "default/hypr"
-    if not any(leaf in path.read_text(errors="replace") for path in hypr.rglob("*.lua")):
-      r.warnings.append(f"{leaf} is not set anywhere in Omarchy's defaults; Hyprland validates it at load")
-    self.add_lua(t, f"lua.set {t.get('path')}", chunk, r)
-
-  def _dispatcher(self, t) -> str:
-    if "action" in t.options:
-      action = t.get("action")
-      if "omarchy" in action:
-        command = action["omarchy"].split()[0]
-        if not (self.dest / "bin" / command).is_file():
-          raise Stale(f"{command} is not an Omarchy command here")
+  def t_lua(self, transform, result):
+    code = (self.resolve_file(transform.get("source")).read_text() if "source" in transform.options else str(transform.get("code"))).strip("\n")
+    require(code, "lua needs code")
+    self.add_lua(transform, "lua", code, result)
+  def t_plugin_hypr(self, transform, result):
+    path = f"/.config/omarchy/plugins/{transform.get('plugin')}/{transform.get('file')}"
+    code = ('do\n  local file = (os.getenv("HOME") or "") .. ' + lua.literal(path)
+            + '\n  local handle = io.open(file, "r")\n  if handle then\n    handle:close()\n    pcall(dofile, file)\n  end\nend')
+    self.add_lua(transform, f"{transform.get('plugin')}'s {transform.get('file')}, if installed", code, result)
+  def t_lua_set(self, transform, result):
+    try: chunk = f"hl.config({lua.literal(lua.nested(transform.get('path'), transform.get('value')))})"
+    except ValueError as error: raise RecipeError(str(error)) from error
+    leaf = transform.get("path").split(".")[-1]
+    if not any(leaf in path.read_text(errors="replace") for path in (self.dest / "default/hypr").rglob("*.lua")):
+      result.warnings.append(f"{leaf} is not set anywhere in Omarchy's defaults; Hyprland validates it at load")
+    self.add_lua(transform, f"lua.set {transform.get('path')}", chunk, result)
+  def _dispatcher(self, transform) -> str:
+    if "action" in transform.options:
+      action = transform.get("action")
+      if "omarchy" in action: _need((self.dest / "bin" / action["omarchy"].split()[0]).is_file(), f"{action['omarchy'].split()[0]} is not an Omarchy command here")
       return tiers.action_lua(action)
-    if "lua" in t.options:
-      return t.get("lua")
-    return lua.literal(t.get("run"))
-
-  def t_bind_add(self, t, r):
-    keys = t.get("keys")
-    bound = lua.literal_bindings(self.dest / "default/hypr")
-    if lua.normalize_keys(keys) in bound:
-      r.warnings.append(f"{keys} is already bound in {bound[lua.normalize_keys(keys)]}; both bindings will fire (use bind.replace)")
-    chunk = f"o.bind({lua.literal(keys)}, {lua.literal(t.get('description'))}, {self._dispatcher(t)})"
-    self.add_lua(t, f"bind.add {keys}", chunk, r)
-
-  def t_bind_replace(self, t, r):
-    keys = t.get("keys")
-    if lua.normalize_keys(keys) not in lua.literal_bindings(self.dest / "default/hypr"):
-      raise Stale(f"{keys} is no longer bound in Omarchy's defaults")
-    chunk = f"o.rebind({lua.literal(keys)}, {lua.literal(t.get('description'))}, {self._dispatcher(t)})"
-    self.add_lua(t, f"bind.replace {keys}", chunk, r)
-
-  def t_bind_remove(self, t, r):
-    keys = t.get("keys")
-    if lua.normalize_keys(keys) not in lua.literal_bindings(self.dest / "default/hypr"):
-      if not t.get("optional", False):
-        raise Stale(f"{keys} is no longer bound in Omarchy's defaults")
-      # Bound only on some Omarchy versions; hl.unbind of a free key does nothing.
-      r.warnings.append(f"{keys} is not bound in this Omarchy; unbinding it anyway")
-    self.add_lua(t, f"bind.remove {keys}", f"hl.unbind({lua.literal(keys)})", r)
-
-  def t_window_rule(self, t, r):
-    """A window rule through Omarchy's own o.window, as its app rules are
-    written: the last matching rule wins, so locked ones win over the
-    user's."""
-    chunk = f"o.window({lua.literal(t.get('match'))}, {lua.literal(t.get('rules'))})"
-    self.add_lua(t, f"window.rule {describe(t)}", chunk, r)
-
-  def add_lua(self, t, label, chunk, r):
-    label = " ".join(label.split())  # a comment line stays one line
-    if t.locked:
-      self.locked_chunks.append(f"-- [{t.id}] {label} (locked)\n{chunk}\n")
-      self.locked_owners.append(r)
-    elif t.over_theme:
-      self.over_theme_chunks.append(f"-- [{t.id}] {label} (over the theme)\n{chunk}\n")
-      self.over_theme_owners.append(r)
-    else:
-      self.lua_chunks.append(f"-- [{t.id}] {label}\n{chunk}\n")
-      self.lua_owners.append(r)
-
-  def t_command_wrap(self, t, r):
-    name = t.get("command")
-    target = self.command(name)
+    return transform.get("lua") if "lua" in transform.options else lua.literal(transform.get("run"))
+  def _bind_info(self, transform):
+    keys, hypr = transform.get("keys"), self.dest / "default/hypr"
+    norm, bound = lua.normalize_keys(keys), lua.literal_bindings(hypr)
+    return keys, norm, lua.key_expr(keys, hypr), bound, norm in self.added_keys or (norm in bound and norm not in self.unbound_keys)
+  def _bind_emit(self, transform, result, fn, expr, norm):
+    self.add_lua(transform, f"{transform.type} {transform.get('keys')}",
+                 f"{fn}({expr}, {lua.literal(transform.get('description'))}, {self._dispatcher(transform)})", result)
+    self.unbound_keys.discard(norm)
+  def t_bind_add(self, transform, result):
+    keys, norm, expr, bound, _ = self._bind_info(transform)
+    if norm in self.added_keys: result.warnings.append(f"{keys} is already bound by earlier transform {self.added_keys[norm]}; both bindings will fire (use bind.replace)")
+    elif norm in bound and norm not in self.unbound_keys: result.warnings.append(f"{keys} is already bound in {bound[norm]}; both bindings will fire (use bind.replace)")
+    self._bind_emit(transform, result, "o.bind", expr, norm)
+    self.added_keys[norm] = transform.id
+  def t_bind_replace(self, transform, result):
+    keys, norm, expr, _, is_bound = self._bind_info(transform)
+    _need(is_bound, f"{keys} is no longer bound in Omarchy's defaults")
+    self._bind_emit(transform, result, "o.rebind", expr, norm)
+  def t_bind_remove(self, transform, result):
+    keys, norm, expr, _, is_bound = self._bind_info(transform)
+    if not is_bound:
+      _need(transform.get("optional", False), f"{keys} is no longer bound in Omarchy's defaults")
+      result.warnings.append(f"{keys} is not bound in this Omarchy; unbinding it anyway")
+    self.add_lua(transform, f"bind.remove {keys}", f"hl.unbind({expr})", result)
+    self.unbound_keys.add(norm)
+    self.added_keys.pop(norm, None)
+  def t_window_rule(self, transform, result):
+    self.add_lua(transform, f"window.rule {describe(transform)}", f"o.window({lua.literal(transform.get('match'))}, {lua.literal(transform.get('rules'))})", result)
+  def add_lua(self, transform, label, chunk, result):
+    bucket, suffix = ("locked", " (locked)") if transform.locked else (("over_theme", " (over the theme)") if transform.over_theme else ("default", ""))
+    chunks, owners = self._lua[bucket]
+    chunks.append(f"-- [{transform.id}] {' '.join(label.split())}{suffix}\n{chunk}\n")
+    owners.append(result)
+  def t_command_wrap(self, transform, result):
+    name, target = transform.get("command"), self.command(transform.get("command"))
     original = target.read_text(errors="replace")
-    if PRIVILEGED_MARKER in original:
-      raise Stale(f"{name} is a privileged entrypoint that verifies its own path; it cannot be wrapped (use command.replace)")
-    if not t.get("before") and not t.get("after"):
-      raise RecipeError("command.wrap needs before and/or after")
+    _need(PRIVILEGED_MARKER not in original, f"{name} is a privileged entrypoint that verifies its own path; it cannot be wrapped (use command.replace)")
+    require(transform.get("before") or transform.get("after"), "command.wrap needs before and/or after")
     moved = self.dest / WRAPPED_DIR / name
     moved.parent.mkdir(parents=True, exist_ok=True)
-    if moved.exists():
-      raise RecipeError(f"{name} is already wrapped by another transform")
+    require(not moved.exists(), f"{name} is already wrapped by another transform")
     target.rename(moved)
-    # Keep the command's metadata so the router, help and menus still see it.
     metadata = "\n".join(line for line in original.splitlines() if line.startswith("# omarchy:"))
-    # The original is found next to the wrapper, not through $OMARCHY_PATH,
-    # which non-login shells may not have.
     upstream = f'"${{BASH_SOURCE[0]%/*}}/.flavor/{name}"'
-    lines = ["#!/bin/bash", "", metadata, "", f"# Wrapped by umami ({self.recipe.name}, transform {t.id}).",
-             f"# The upstream command is {WRAPPED_DIR}/{name}.", ""]
-    if t.get("before"):
-      lines += [t.get("before"), ""]
-    if t.get("after"):
-      lines += [f'{upstream} "$@"', "status=$?", ""]
-      run_after = t.get("after_on_failure", False)
-      lines += [t.get("after") if run_after else f"if (( status == 0 )); then\n  {t.get('after')}\nfi", "", "exit $status"]
-    else:
-      lines += [f'exec {upstream} "$@"']
+    tail = ([f'{upstream} "$@"', "status=$?", "", after if transform.get("after_on_failure", False) else f"if (( status == 0 )); then\n  {after}\nfi", "", "exit $status"]
+            if (after := transform.get("after")) else [f'exec {upstream} "$@"'])
+    lines = ["#!/bin/bash", "", metadata, "", f"# Wrapped by umami ({self.recipe.name}, transform {transform.id}).", f"# The upstream command is {WRAPPED_DIR}/{name}.", "",
+             *([transform.get("before"), ""] if transform.get("before") else []), *tail]
     target.write_text("\n".join(lines) + "\n")
     target.chmod(0o755)
-    r.changed += [self.rel(target), self.rel(moved)]
-
-  def t_command_replace(self, t, r):
-    target = self.command(t.get("command"))
-    source = self.recipe.resolve_source(t.get("source"))
-    if not source.is_file():
-      raise RecipeError(f"source not found: {t.get('source')}")
-    self.check_upstream_hash(target, t.get("upstream_sha256"), r)
+    result.changed += [self.rel(target), self.rel(moved)]
+  def t_command_replace(self, transform, result):
+    target, source = self.command(transform.get("command")), self.resolve_file(transform.get("source"))
+    self.check_upstream_hash(target, transform.get("upstream_sha256"), result)
     shutil.copy2(source, target)
     target.chmod(0o755)
-    r.changed.append(self.rel(target))
-
-  # ---------------------------------------------------------------- shell
-
+    result.changed.append(self.rel(target))
   def plugin_manifests(self) -> dict:
-    """Map plugin id -> manifest path for first-party plugins."""
     found = {}
-    root = self.dest / "shell/plugins"
-    for path in sorted(root.rglob("*.json")):
-      if path.name != "manifest.json" and not path.name.endswith(".manifest.json"):
-        continue
-      try:
-        manifest = json.loads(path.read_text())
-      except (OSError, json.JSONDecodeError):
-        continue
-      if isinstance(manifest, dict) and manifest.get("id"):
-        found.setdefault(manifest["id"], path)
+    for path in sorted((self.dest / "shell/plugins").rglob("*.json")):
+      if (path.name == "manifest.json" or path.name.endswith(".manifest.json")) and isinstance(data := ui.read_json(path), dict) and data.get("id"):
+        found.setdefault(data["id"], path)
     return found
-
+  def _text_contains(self, path: Path, needle: str) -> bool:
+    try: return needle in path.read_text(errors="strict")
+    except (UnicodeDecodeError, OSError): return False
   def references(self, plugin_id: str, exclude: Path) -> list:
-    """Files outside the plugin that mention its id (callers to check)."""
-    hits = []
-    for folder in ("bin", "default", "shell"):
-      for path in (self.dest / folder).rglob("*"):
-        if not path.is_file() or path.is_relative_to(exclude) or path.stat().st_size > 2_000_000:
-          continue
-        try:
-          if plugin_id in path.read_text(errors="strict"):
-            hits.append(self.rel(path))
-        except (UnicodeDecodeError, OSError):
-          continue
-    return hits
-
-  def t_shell_plugins_remove(self, t, r):
-    manifests = self.plugin_manifests()
-    ids = t.get("ids")
-    absent = [pid for pid in ids if pid not in manifests]
-    if len(absent) == len(ids):
-      raise Stale(f"none of these plugins exist upstream: {', '.join(absent)}")
-    if absent:
-      r.status = "drift"
-      r.warnings.append(f"no longer upstream (skipped): {', '.join(absent)}")
-    if not self.recipe.code:
-      for pid in ids:
-        if pid in absent:
-          continue
-        kinds = set(json.loads(manifests[pid].read_text()).get("kinds") or [])
-        if kinds - tiers.REMOVABLE_KINDS:
-          raise RecipeError(f"{pid} is a {', '.join(sorted(kinds - tiers.REMOVABLE_KINDS))}; removing it "
-                            "runs without part of Omarchy, so it needs code = true in [flavor]")
-    for pid in ids:
-      if pid in absent:
-        continue
-      manifest = manifests[pid]
-      # Removing only the manifest keeps the plugin undiscovered without
-      # breaking anything that imports its QML.
-      manifest.unlink()
-      r.changed.append(self.rel(manifest))
-      # So omarchy plugin enable can say why it is missing.
-      removed = self.dest / REPORT_DIR / "removed"
-      removed.parent.mkdir(exist_ok=True)
-      with removed.open("a") as handle:
-        handle.write(pid + "\n")
-      callers = self.references(pid, manifest.parent)
-      if callers:
-        r.warnings.append(f"{pid} is still referenced by: {', '.join(callers[:8])}" + (" ..." if len(callers) > 8 else ""))
-
+    paths = (p for folder in ("bin", "default", "shell") for p in (self.dest / folder).rglob("*"))
+    return [self.rel(p) for p in paths if p.is_file() and not p.is_relative_to(exclude) and p.stat().st_size <= 2_000_000 and self._text_contains(p, plugin_id)]
+  def _require_removable(self, manifest: Path, message_fn):
+    kinds = set(json.loads(manifest.read_text()).get("kinds") or []) - tiers.REMOVABLE_KINDS
+    require(not kinds, message_fn(", ".join(sorted(kinds))))
+  def _record_ipc_gaps(self, old_dir: Path, new_dir: Path, result: Result, fmt, limit: int | None = None):
+    if gaps := ipc.missing(ipc.surface(old_dir), ipc.surface(new_dir)):
+      result.status = "drift"
+      result.warnings.append(fmt(len(gaps), ", ".join(gaps[:limit] if limit else gaps) + (" ..." if limit and len(gaps) > limit else "")))
   def _read_manifest(self, source: Path) -> dict:
     manifest = source / "manifest.json"
-    if not manifest.is_file():
-      raise RecipeError(f"{source} has no manifest.json")
-    try:
-      data = json.loads(manifest.read_text())
-    except json.JSONDecodeError as error:
-      raise RecipeError(f"{manifest}: {error}") from error
-    if not data.get("id"):
-      raise RecipeError(f"{manifest} has no id")
-    # The id names the plugin's directory in the tree.
-    if not (isinstance(data["id"], str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", data["id"])):
-      raise RecipeError(f"{manifest}: id {data['id']!r} is not a plugin id (letters, digits, . _ -)")
+    require(manifest.is_file(), f"{source} has no manifest.json")
+    require(isinstance(data := ui.read_json(manifest), dict), f"{manifest}: invalid json")
+    require(isinstance(pid := data.get("id"), str) and tiers.SHELL_ID.fullmatch(pid), f"{manifest}: id {pid!r} is not a plugin id (letters, digits, . _ -)")
     return data
-
-  def t_shell_plugins_add(self, t, r):
-    source = self.recipe.resolve_source(t.get("source"))
-    data = self._read_manifest(source)
-    if data["id"] in self.plugin_manifests():
-      raise RecipeError(f"plugin {data['id']} already exists upstream (use shell.plugins.replace)")
-    target = self.dest / FLAVOR_PLUGINS / data["id"]
-    shutil.copytree(source, target)
-    r.changed.append(self.rel(target))
-    r.warnings.append(f"{data['id']} runs as a first-party plugin with Omarchy's trusted host objects")
-
-  def t_shell_plugins_replace(self, t, r):
-    pid = t.get("plugin")
-    manifests = self.plugin_manifests()
-    if pid not in manifests:
-      raise Stale(f"plugin {pid} no longer exists upstream")
-    source = self.recipe.resolve_source(t.get("source"))
-    data = self._read_manifest(source)
-    if data["id"] != pid:
-      raise RecipeError(f"replacement manifest id is {data['id']!r}, expected {pid!r}")
-    old_manifest = manifests[pid]
-    old_dir = old_manifest.parent
-    gaps = ipc.missing(ipc.surface(old_dir), ipc.surface(source))
-    # Keep the original's code (other QML may import it); only its manifest
-    # goes, and the replacement takes the id.
+  def t_shell_plugins_remove(self, transform, result):
+    manifests, ids = self.plugin_manifests(), transform.get("ids")
+    absent = [pid for pid in ids if pid not in manifests]
+    _need(len(absent) < len(ids), f"none of these plugins exist upstream: {', '.join(absent)}")
+    if absent:
+      result.status = "drift"
+      result.warnings.append(f"no longer upstream (skipped): {', '.join(absent)}")
+    present = [pid for pid in ids if pid not in absent]
+    for pid in ([] if self.recipe.code else present):
+      self._require_removable(manifests[pid], lambda ks, pid=pid: f"{pid} is a {ks}; removing it runs without part of Omarchy, so it needs code = true in [flavor]")
+    (self.dest / REPORT_DIR).mkdir(exist_ok=True)
+    with (self.dest / REPORT_DIR / "removed").open("a") as handle: handle.write("".join(pid + "\n" for pid in present))
+    for pid in present:
+      manifest = manifests[pid]
+      manifest.unlink()
+      result.changed.append(self.rel(manifest))
+      if callers := self.references(pid, manifest.parent):
+        result.warnings.append(f"{pid} is still referenced by: {', '.join(callers[:8])}" + (" ..." if len(callers) > 8 else ""))
+  def t_shell_plugins_add(self, transform, result):
+    source = self.recipe.resolve_source(transform.get("source"))
+    pid = self._read_manifest(source)["id"]
+    require(pid not in self.plugin_manifests(), f"plugin {pid} already exists upstream (use shell.plugins.replace)")
+    result.changed.append(self.rel(shutil.copytree(source, self.dest / FLAVOR_PLUGINS / pid)))
+    result.warnings.append(f"{pid} runs as a first-party plugin with Omarchy's trusted host objects")
+  def t_shell_plugins_replace(self, transform, result):
+    pid, manifests = transform.get("plugin"), self.plugin_manifests()
+    _need(pid in manifests, f"plugin {pid} no longer exists upstream")
+    source = self.recipe.resolve_source(transform.get("source"))
+    require((data := self._read_manifest(source))["id"] == pid, f"replacement manifest id is {data['id']!r}, expected {pid!r}")
+    target, old_manifest = self.dest / FLAVOR_PLUGINS / pid, manifests[pid]
+    require(not target.exists(), f"plugin {pid} was already replaced by another transform")
+    self._record_ipc_gaps(old_manifest.parent, source, result, lambda _, shown: f"replacement does not answer IPC the original did: {shown}")
     old_manifest.unlink()
-    target = self.dest / FLAVOR_PLUGINS / pid
     shutil.copytree(source, target)
-    r.changed += [self.rel(old_manifest), self.rel(target)]
-    if gaps:
-      r.status = "drift"
-      r.warnings.append(f"replacement does not answer IPC the original did: {', '.join(gaps)}")
-
-  def t_shell(self, t, r):
-    source = self.recipe.resolve_source(t.get("source"))
-    if not (source / "shell.qml").is_file():
-      raise RecipeError(f"{t.get('source')} has no shell.qml")
-    gaps = ipc.missing(ipc.surface(self.dest / "shell"), ipc.surface(source))
+    result.changed += [self.rel(old_manifest), self.rel(target)]
+  def t_shell(self, transform, result):
+    source = self.recipe.resolve_source(transform.get("source"))
+    require((source / "shell.qml").is_file(), f"{transform.get('source')} has no shell.qml")
+    self._record_ipc_gaps(self.dest / "shell", source, result, lambda count, shown: f"replacement shell does not answer {count} IPC calls: {shown}", limit=12)
     shutil.rmtree(self.dest / "shell")
     shutil.copytree(source, self.dest / "shell")
-    r.changed.append("shell")
-    if gaps:
-      r.status = "drift"
-      r.warnings.append(f"replacement shell does not answer {len(gaps)} IPC calls: {', '.join(gaps[:12])}" + (" ..." if len(gaps) > 12 else ""))
-
-  # ------------------------------------------------------------------ run
-
+    result.changed.append("shell")
+  def _write_lua_layer(self, rel_path, note, chunks, owners, hooked, fallback=None):
+    (self.dest / rel_path).write_text(f'-- Generated by umami for flavor "{self.recipe.name}". Do not edit.\n{note}\n\n' + "\n".join(chunks))
+    changed = [rel_path] + ([hooked] if hooked else [])
+    if not hooked and fallback: self._lua["default"][0].append(fallback[0])
+    for result in owners:
+      if result.status in ("applied", "drift"):
+        result.changed += changed
+        if not hooked and fallback:
+          result.status = "drift"
+          result.warnings.append(fallback[1])
   def write_lua(self):
-    self.write_locked_lua()
-    self.write_over_theme_lua()
-    # The user layer, for whoever logs in: the recipe's plugins, defaults
-    # and locks, and tidying plugins an earlier flavor left behind. Always
-    # present, so switching to a flavor without plugins still tidies.
-    self.lua_chunks.append(
-        "-- [user] user layer: the flavor's plugins and defaults for this user\n"
-        'hl.on("hyprland.start", function()\n'
-        f'  hl.exec_cmd("{USER_SYNC}")\n'
-        "end)\n")
-    module = self.dest / FLAVOR_LUA
-    header = (f'-- Generated by umami for flavor "{self.recipe.name}". Do not edit.\n'
-              "-- Runs after Omarchy's defaults and before your ~/.config/hypr overrides.\n\n")
-    module.write_text(header + "\n".join(self.lua_chunks))
     entry = self.dest / "default/hypr/omarchy.lua"
+    require(entry.is_file(), "default/hypr/omarchy.lua not found")
+    for key, target, anchor, prefix, note, missing in (
+        ("locked", LOCKED_LUA, None, "", "-- Locked by the flavor: runs after your ~/.config/hypr files, so these win.",
+         f"{LOCKED_ENTRY} not found: locked settings load before your config and do not hold"),
+        ("over_theme", OVER_THEME_LUA, THEME_ANCHOR, "\n",
+         "-- Over the theme: runs after the theme's settings and before your\n-- ~/.config/hypr files, so these win over the theme and you win over them.",
+         "the theme line was not found in omarchy.lua: these load before the theme and a theme still wins"),
+    ):
+      chunks, owners = self._lua[key]
+      if not chunks: continue
+      mod = f"default.hypr.{Path(target).stem}"
+      hooked = None
+      if anchor is None and (toggles := self.dest / LOCKED_ENTRY).is_file():
+        toggles.write_text(toggles.read_text().rstrip("\n") + f'\n\n-- umami: the flavor\'s locked settings\nrequire("{mod}")\n')
+        hooked = LOCKED_ENTRY
+      elif anchor and (txt := entry.read_text()).count(anchor) == 1:
+        entry.write_text(txt.replace(anchor, f'{anchor}{prefix}require_optional.module("{mod}")'))
+        hooked = "default/hypr/omarchy.lua"
+      self._write_lua_layer(target, note, chunks, owners, hooked, (f'-- [{key}] hook not found\nrequire("{mod}")\n', missing))
+    default_chunks, default_owners = self._lua["default"]
+    default_chunks.append(f'-- [user] user layer: the flavor\'s plugins and defaults for this user\nhl.on("hyprland.start", function()\n  hl.exec_cmd("{USER_SYNC}")\nend)\n')
+    self._write_lua_layer(FLAVOR_LUA, "-- Runs after Omarchy's defaults and before your ~/.config/hypr overrides.", default_chunks, default_owners, "default/hypr/omarchy.lua")
     text = entry.read_text()
-    anchor = next((a for a in LUA_HOOK_ANCHORS if text.count(a) == 1), None)
-    if anchor and "require_optional" in text:
-      text = text.replace(anchor, 'require_optional.module("default.hypr.flavor")\n' + anchor)
-      where = f"before {anchor}"
+    if (anchor := next((item for item in LUA_HOOK_ANCHORS if text.count(item) == 1), None)) and "require_optional" in text:
+      entry.write_text(text.replace(anchor, 'require_optional.module("default.hypr.flavor")\n' + anchor))
     else:
-      text += '\n-- umami\nrequire("default.hypr.flavor")\n'
-      where = "at the end of omarchy.lua (anchor not found)"
-    entry.write_text(text)
-    for result in self.lua_owners:
-      if result.status in ("applied", "drift"):
-        result.changed += [FLAVOR_LUA, "default/hypr/omarchy.lua"]
-    if "anchor not found" in where and self.lua_owners:
-      self.lua_owners[0].warnings.append(f"flavor.lua is loaded {where}")
-
-  def write_over_theme_lua(self):
-    if not self.over_theme_chunks:
-      return
-    header = (f'-- Generated by umami for flavor "{self.recipe.name}". Do not edit.\n'
-              "-- Over the theme: runs after the theme's settings and before your\n"
-              "-- ~/.config/hypr files, so these win over the theme and you win over them.\n\n")
-    (self.dest / OVER_THEME_LUA).write_text(header + "\n".join(self.over_theme_chunks))
-    entry = self.dest / "default/hypr/omarchy.lua"
-    text = entry.read_text() if entry.is_file() else ""
-    changed = [OVER_THEME_LUA]
-    if text.count(THEME_ANCHOR) == 1:
-      entry.write_text(text.replace(THEME_ANCHOR, THEME_ANCHOR + '\nrequire_optional.module("default.hypr.flavor-over-theme")'))
-      changed.append("default/hypr/omarchy.lua")
-      warning = None
-    else:
-      # No theme line to follow: load with the flavor's other settings,
-      # where a theme still wins. Reported, so it is not silently soft.
-      self.lua_chunks.append('-- [over_theme] theme line not found\nrequire("default.hypr.flavor-over-theme")\n')
-      warning = "the theme line was not found in omarchy.lua: these load before the theme and a theme still wins"
-    for result in self.over_theme_owners:
-      if result.status in ("applied", "drift"):
-        result.changed += changed
-        if warning:
-          result.status = "drift"
-          result.warnings.append(warning)
-
-  def write_locked_lua(self):
-    if not self.locked_chunks:
-      return
-    header = (f'-- Generated by umami for flavor "{self.recipe.name}". Do not edit.\n'
-              "-- Locked by the flavor: runs after your ~/.config/hypr files, so these win.\n\n")
-    (self.dest / LOCKED_LUA).write_text(header + "\n".join(self.locked_chunks))
-    entry = self.dest / LOCKED_ENTRY
-    changed = [LOCKED_LUA]
-    if entry.is_file():
-      entry.write_text(entry.read_text().rstrip("\n") + '\n\n-- umami: the flavor\'s locked settings\nrequire("default.hypr.flavor-locked")\n')
-      changed.append(LOCKED_ENTRY)
-      warning = None
-    else:
-      # No toggles.lua: load with the flavor's defaults, where the user's
-      # config still wins. Reported, so the lock is not silently soft.
-      self.lua_chunks.append('-- [locked] toggles.lua not found\nrequire("default.hypr.flavor-locked")\n')
-      warning = f"{LOCKED_ENTRY} not found: locked settings load before your config and do not hold"
-    for result in self.locked_owners:
-      if result.status in ("applied", "drift"):
-        result.changed += changed
-        if warning:
-          result.status = "drift"
-          result.warnings.append(warning)
-
-  # Stock Omarchy takes any OMARCHY_PATH but /usr/share/omarchy for a dev
-  # checkout: switching channel would unlink the flavor, and the version
-  # would read "dev". These teach the composed copy that the flavor's tree
-  # is a package install too. They are the compositor's own (not part of a
-  # recipe's tier), and one that stops applying is reported, never fatal.
-  LIVE_TREE = "/var/lib/umami/tree"
-  BUILTIN_PATCHES = [
-      ("bin/omarchy-channel-set", "switching channel keeps the flavor",
-       'if [[ -z $dev_checkout && $OMARCHY_PATH != "/usr/share/omarchy" ]]; then',
-       'if [[ -z $dev_checkout && $OMARCHY_PATH != "/usr/share/omarchy" && $OMARCHY_PATH != "{tree}" ]]; then'),
-      # Every non-dev switch unlinks, which would write stock into
-      # /etc/omarchy.conf and drop the flavor at the next reboot.
-      ("bin/omarchy-channel-set", "switching channel doesn't point Omarchy back at stock",
-       '  omarchy-dev-unlink --no-reboot\n',
-       '  [[ $OMARCHY_PATH == "{tree}" ]] || omarchy-dev-unlink --no-reboot\n'),
-      # The hook has just recomposed the tree onto the new channel's
-      # Omarchy, so the update that follows runs from it.
-      ("bin/omarchy-channel-set", "the update after a switch runs from the flavor",
-       '  export OMARCHY_PATH=/usr/share/omarchy\n',
-       '  [[ $OMARCHY_PATH == "{tree}" ]] || export OMARCHY_PATH=/usr/share/omarchy\n'),
-      ("bin/omarchy-channel-current", "the channel reads stable or edge, not dev",
-       'if [[ $OMARCHY_PATH != "/usr/share/omarchy" ]]; then',
-       'if [[ $OMARCHY_PATH != "/usr/share/omarchy" && $OMARCHY_PATH != "{tree}" ]]; then'),
-      ("bin/omarchy-version", "the version reads the package's, not dev",
-       'if [[ $omarchy_path != "/usr/share/omarchy" ]]; then',
-       'if [[ $omarchy_path != "/usr/share/omarchy" && $omarchy_path != "{tree}" ]]; then'),
-      ("bin/omarchy-version-branch", "no dev branch is reported",
-       '[[ $omarchy_path != "/usr/share/omarchy" ]] || exit 1',
-       '[[ $omarchy_path != "/usr/share/omarchy" && $omarchy_path != "{tree}" ]] || exit 1'),
-      ("bin/omarchy-update-dev", "omarchy update doesn't treat the tree as a checkout",
-       '[[ $OMARCHY_PATH != "/usr/share/omarchy" ]] || exit 0',
-       '[[ $OMARCHY_PATH != "/usr/share/omarchy" && $OMARCHY_PATH != "{tree}" ]] || exit 0'),
-      ("bin/omarchy-plugin-enable", "a plugin the flavor removed says so",
-       "  fail \"plugin '$id' is not known; run: omarchy-shell shell rescanPlugins\"",
-       "  grep -qxF -- \"$id\" \"{tree}/.flavor/removed\" 2>/dev/null &&\n"
-       "    fail \"plugin '$id' is not available: this machine's flavor removes it (see: umami status)\"\n"
-       "  fail \"plugin '$id' is not known; run: omarchy-shell shell rescanPlugins\""),
-  ]
-
+      entry.write_text(text + '\n-- umami\nrequire("default.hypr.flavor")\n')
+      if default_owners: default_owners[0].warnings.append("flavor.lua is loaded at the end of omarchy.lua (anchor not found)")
   def check_bar_removals(self):
-    """[defaults.bar] and [locked.bar] remove go through omarchy-plugin-disable,
-    which turns off any plugin. Declaratively that is only what is on screen,
-    as for shell.plugins.remove: a service, such as idle or the lock screen,
-    needs code = true."""
-    if self.recipe.code:
-      return
+    if self.recipe.code: return
     manifests = self.plugin_manifests()
     for table, name in ((self.recipe.defaults, "defaults"), (self.recipe.locked, "locked")):
-      for wid in (table.get("bar") or {}).get("remove", []):
-        if wid not in manifests:
-          continue
-        kinds = set(json.loads(manifests[wid].read_text()).get("kinds") or [])
-        if kinds - tiers.REMOVABLE_KINDS:
-          raise RecipeError(f"[{name}.bar] remove names {wid}, a {', '.join(sorted(kinds - tiers.REMOVABLE_KINDS))}: "
-                            "turning it off stops part of Omarchy, so it needs code = true in [flavor]")
-
+      for wid in (w for w in (table.get("bar") or {}).get("remove", []) if w in manifests):
+        self._require_removable(manifests[wid], lambda ks, name=name, wid=wid: (
+            f"[{name}.bar] remove names {wid}, a {ks}: turning it off stops part of Omarchy, so it needs code = true in [flavor]"))
   def builtin_patches(self) -> list:
-    """An Omarchy that reads OMARCHY_PATH_TYPE (omacom/omarchy#19538) already
-    treats the tree as a package install, so its scripts need no patch."""
     results = []
-    for rel, why, old, new in self.BUILTIN_PATCHES:
+    for rel, why, path_type, old, new in self.BUILTIN_PATCHES:
       path = self.dest / rel
       text = path.read_text(errors="replace") if path.is_file() else ""
-      if "OMARCHY_PATH_TYPE" in text:
-        results.append({"file": rel, "why": why, "status": "upstream"})
+      if path_type and "OMARCHY_PATH_TYPE" in text: status = "upstream"
       elif text.count(old) == 1:
         path.write_text(text.replace(old, new.format(tree=self.LIVE_TREE)))
-        results.append({"file": rel, "why": why, "status": "applied"})
-      else:
-        results.append({"file": rel, "why": why, "status": "stale"})
+        status = "applied"
+      else: status = "stale"
+      results.append({"file": rel, "why": why, "status": status})
     return results
-
   def run(self) -> dict:
-    if self.dest.exists() and any(self.dest.iterdir()):
-      raise RecipeError(f"destination is not empty: {self.dest}")
+    require(self.source.is_dir(), f"source directory not found: {self.source}")
+    require(not (self.dest.exists() and any(self.dest.iterdir())), f"destination is not empty: {self.dest}")
     self.dest.mkdir(parents=True, exist_ok=True)
     copy_tree(self.source, self.dest)
-
-    for t in self.recipe.transforms:
-      r = Result(t.id, t.type, t.required, locked=t.locked, over_theme=t.over_theme, what=describe(t))
-      handler = getattr(self, "t_" + t.type.replace(".", "_"))
-      try:
-        handler(t, r)
-      except Stale as error:
-        r.status, r.detail = "stale", str(error)
-      except (RecipeError, OSError, ValueError) as error:
-        r.status, r.detail = "failed", str(error)
-      self.results.append(r)
+    for transform in self.recipe.transforms:
+      result = Result(transform.id, transform.type, transform.required, locked=transform.locked, over_theme=transform.over_theme, what=describe(transform))
+      try: getattr(self, "t_" + transform.type.replace(".", "_"))(transform, result)
+      except Stale as error: result.status, result.detail = "stale", str(error)
+      except (RecipeError, OSError, ValueError) as error: result.status, result.detail = "failed", str(error)
+      self.results.append(result)
     self.check_bar_removals()
     self.write_lua()
-    builtin = self.builtin_patches()
-
-    blocking = [r for r in self.results if r.required and r.status in ("stale", "failed")]
-    if blocking:
-      status = "failed"
-    elif any(r.status != "applied" for r in self.results):
-      status = "degraded"
-    else:
-      status = "ok"
-
-    version = self.source / "version"
+    builtin, blocking = self.builtin_patches(), [res for res in self.results if res.required and res.status in ("stale", "failed")]
+    status = "failed" if blocking else ("degraded" if any(res.status != "applied" for res in self.results) else "ok")
     report = {
-        "flavor": self.recipe.name,
-        "code": [f"{tid}: {reason}" for tid, reason in self.recipe.code_transforms],
-        "recipe": str(self.recipe.path),
-        "source": str(self.source),
-        "source_version": version.read_text().strip() if version.is_file() else "",
-        "composed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-        "status": status,
-        "blocking": [r.id for r in blocking],
-        "transforms": [r.__dict__ for r in self.results],
-        "locked": self.recipe.locked,
-        "defaults": self.recipe.defaults,
-        "plugins": [p["id"] for p in self.recipe.plugins],
-        "packages": [p["name"] for p in self.recipe.packages],
-        "drops": self.recipe.drops,
-        "system": self.recipe.system,
-        "suites": [{"id": x["id"], "command": x["command"], "package": x["package"]} for x in self.recipe.suites],
-        "builtin": builtin,
+        "flavor": self.recipe.name, "code": [f"{tid}: {r}" for tid, r in self.recipe.code_transforms], "recipe": str(self.recipe.path), "source": str(self.source),
+        "source_version": (self.source / "version").read_text().strip() if (self.source / "version").is_file() else "", "status": status, "builtin": builtin,
+        "composed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"), "blocking": [r.id for r in blocking],
+        "transforms": [r.__dict__ for r in self.results], "locked": self.recipe.locked, "defaults": self.recipe.defaults,
+        "plugins": [p["id"] for p in self.recipe.plugins], "packages": [p["name"] for p in self.recipe.packages], "drops": self.recipe.drops,
+        "system": self.recipe.system, "suites": [{"id": s["id"], "command": s["command"], "package": s["package"]} for s in self.recipe.suites],
     }
+    (self.dest / REPORT_DIR).mkdir(exist_ok=True)
     report_dir = self.dest / REPORT_DIR
-    report_dir.mkdir(exist_ok=True)
     (report_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
-    shutil.copy2(self.recipe.path, report_dir / "recipe.toml")
-    (report_dir / "recipe.toml").chmod(0o644)  # each user's sync reads it
-    # A background goes with the recipe copy, where each user's sync finds it.
-    for table in (self.recipe.defaults, self.recipe.locked):
-      if "background" in table:
-        target = report_dir / table["background"]
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(self.recipe.resolve_source(table["background"]), target)
-        target.chmod(0o644)
+    bgs = [(self.recipe.resolve_source(bg), report_dir / bg) for t in (self.recipe.defaults, self.recipe.locked) if (bg := t.get("background"))]
+    for src, dst in [(self.recipe.path, report_dir / "recipe.toml"), *bgs]:
+      dst.parent.mkdir(parents=True, exist_ok=True)
+      shutil.copyfile(src, dst)
+      dst.chmod(0o644)
     return report

@@ -172,7 +172,7 @@ idle = { screensaver = 0, lock = 300 } # seconds; 0 turns it off
 [defaults.apps]
 hide = ["YouTube", "WhatsApp"]        # out of the app launcher
 webapps = [{ name = "Wiki", url = "https://wiki.example.com", icon = "https://wiki.example.com/icon.png" }]
-tuis = [{ name = "Disk usage", command = "ncdu /", style = "float", icon = "disk" }]
+tuis = [{ name = "Disk usage", command = "ncdu /", style = "float", icon = "disk" }]  # requires code = true
 
 [defaults.apps.open]                  # what opens a kind of file or link (xdg-mime)
 "application/pdf" = "org.gnome.Papers.desktop"

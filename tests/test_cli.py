@@ -1,12 +1,14 @@
-"""What umami prints: plain sentences for people, complete JSON for agents."""
-
 import contextlib
 import io
 import json
 import os
+import sys
 import unittest
 from pathlib import Path
 from unittest import mock
+
+if __package__ in (None, ""):
+  sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from umami import cli, system, ui
 from tests.test_compose import Fixture
@@ -96,6 +98,34 @@ class OutputTest(Fixture):
       code, out = self.run_cli("status", "--json")
       data = json.loads(out)
       self.assertEqual((data["next_boot"], data["this_session"]), (str(system.TREE), str(system.STOCK)))
+
+  def test_unified_reports_binary_files_without_diffing_bytes(self):
+    (self.source / "assets").mkdir()
+    (self.dest / "assets").mkdir(parents=True)
+    (self.source / "assets/icon.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00old")
+    (self.dest / "assets/icon.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00new")
+    (self.dest / "assets/new.bin").write_bytes(b"\x00\x01\x02")
+    diff = cli.unified(self.source, self.dest, {
+        "added": ["assets/new.bin"],
+        "removed": [],
+        "changed": ["assets/icon.png"],
+    })
+    self.assertIn("Binary files stock/assets/new.bin and flavor/assets/new.bin differ\n", diff)
+    self.assertIn("Binary files stock/assets/icon.png and flavor/assets/icon.png differ\n", diff)
+
+  def test_plan_diff_emits_binary_notice_for_added_binary_file(self):
+    (self.recipe_dir / "files").mkdir(parents=True)
+    (self.recipe_dir / "files/logo.bin").write_bytes(b"\x00\xfflogo")
+    self.recipe("""
+      [[transform]]
+      id = "bin"
+      type = "file.add"
+      path = "assets/logo.bin"
+      source = "files/logo.bin"
+    """)
+    code, out = self.run_cli("plan", str(self.recipe_dir / "recipe.toml"), "--source", str(self.source), "--diff")
+    self.assertEqual(code, 0)
+    self.assertIn("Binary files stock/assets/logo.bin and flavor/assets/logo.bin differ", out)
 
 
 if __name__ == "__main__":

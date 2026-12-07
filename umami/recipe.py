@@ -1,54 +1,18 @@
-"""Load and validate a flavor recipe (TOML)."""
-
-import re
-import tomllib
+import os, re, tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
-
 from . import tiers
-
-# Transform type -> keys it requires (beyond id/type/required).
 REQUIRED_KEYS = {
-    "file.add": ["path", "source"],
-    "file.remove": ["path"],
-    "patch": ["file", "anchor"],
-    "diff": [],
-    "lua.set": ["path", "value"],
-    "lua": [],
-    "plugin.hypr": ["plugin", "file"],
-    "bind.add": ["keys", "description"],
-    "bind.replace": ["keys", "description"],
-    "bind.remove": ["keys"],
-    "window.rule": ["match", "rules"],
-    "command.wrap": ["command"],
-    "command.replace": ["command", "source"],
-    "shell.plugins.add": ["source"],
-    "shell.plugins.remove": ["ids"],
-    "shell.plugins.replace": ["plugin", "source"],
-    "shell": ["source"],
+    "file.add": ["path", "source"], "file.remove": ["path"], "patch": ["file", "anchor"], "diff": [], "lua.set": ["path", "value"], "lua": [],
+    "plugin.hypr": ["plugin", "file"], "bind.add": ["keys", "description"], "bind.replace": ["keys", "description"], "bind.remove": ["keys"],
+    "window.rule": ["match", "rules"], "command.wrap": ["command"], "command.replace": ["command", "source"],
+    "shell.plugins.add": ["source"], "shell.plugins.remove": ["ids"], "shell.plugins.replace": ["plugin", "source"], "shell": ["source"],
 }
-
-
-# Transforms that may say `locked = true`: loaded after the user's own
-# Hyprland files, so the flavor's setting or key wins. shell.plugins.remove is
-# always locked: it takes the plugin out of the tree.
-LOCKABLE = {"lua.set", "lua", "bind.add", "bind.replace", "bind.remove", "plugin.hypr", "shell.plugins.remove",
-            "window.rule"}
-
-# Transforms that may say `over_theme = true`: loaded right after the theme's
-# Hyprland settings, so the flavor's look wins over the theme's while the
-# user's own Hyprland files still win over the flavor.
-OVER_THEME = {"lua.set", "lua"}
-
-
-class UmamiError(Exception):
-  """Something umami can't do, said in a sentence; main reports it once."""
-
-
-class RecipeError(UmamiError):
-  pass
-
-
+LOCKABLE = {"lua.set", "lua", "bind.add", "bind.replace", "bind.remove", "plugin.hypr", "shell.plugins.remove", "window.rule"}
+OVER_THEME, BAR_SECTIONS = {"lua.set", "lua"}, {"left", "centerBegin", "center", "centerEnd", "tray", "right"}
+UNIT_KINDS, POWER_PROFILES, RESERVED_BG = (".service", ".socket", ".timer", ".path"), ("power-saver", "balanced", "performance"), {"recipe.toml", "report.json", "removed"}
+class UmamiError(Exception): pass
+class RecipeError(UmamiError): pass
 @dataclass
 class Transform:
   id: str
@@ -57,11 +21,7 @@ class Transform:
   options: dict
   locked: bool = False
   over_theme: bool = False
-
-  def get(self, key, default=None):
-    return self.options.get(key, default)
-
-
+  def get(self, key, default=None): return self.options.get(key, default)
 @dataclass
 class Recipe:
   name: str
@@ -77,380 +37,207 @@ class Recipe:
   system: dict = field(default_factory=dict)
   code: bool = False
   code_transforms: list = field(default_factory=list)
-
   @property
-  def root(self) -> Path:
-    """Directory that relative `source` paths resolve against."""
-    return self.path.parent
-
+  def root(self) -> Path: return self.path.parent
   def resolve_source(self, source: str) -> Path:
     resolved = (self.root / source).resolve()
-    if not resolved.is_relative_to(self.root.resolve()):
-      raise RecipeError(f"source escapes the recipe directory: {source}")
+    require(resolved.is_relative_to(self.root.resolve()), f"source escapes the recipe directory: {source}")
     return resolved
-
-
-
-def plain_text(value) -> bool:
-  """A non-empty, one-line string: names and ids end up in Lua comments and
-  command lines, where a line break would start new code."""
-  return isinstance(value, str) and bool(value) and not any(ord(c) < 32 or ord(c) == 127 for c in value)
-
+_all_list = lambda val, pred: isinstance(val, list) and all(pred(x) for x in val)
+def require(ok, message: str):
+  if not ok: raise RecipeError(message)
+def _check_keys(table: dict, allowed: set, where: str):
+  if unknown := set(table) - allowed: raise RecipeError(f"{where}: unknown keys {', '.join(sorted(unknown))}")
+def _match(pattern: str, value) -> bool: return isinstance(value, str) and bool(re.fullmatch(pattern, value))
+def plain_text(value) -> bool: return isinstance(value, str) and bool(value) and not any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+def _valid_mode(mode) -> bool: return isinstance(mode, str) and bool(re.fullmatch(r"0?[0-7]{3}", mode))
+def _port_ok(rule) -> bool:
+  if not _match(r"[1-9][0-9]{0,4}(:[1-9][0-9]{0,4})?/(tcp|udp)", rule): return False
+  nums = [int(part) for part in rule.split("/")[0].split(":")]
+  return all(num <= 65535 for num in nums) and (len(nums) == 1 or nums[0] <= nums[1])
+def _iter_tables(raw_list, kind: str, req_keys=(), allowed=None, truthy: bool = False):
+  require(isinstance(raw_list, list), f"[[{kind}]] must be a list of tables")
+  for index, raw in enumerate(raw_list):
+    where = f"{kind} #{index + 1}"
+    require(isinstance(raw, dict), f"{where}: must be a table")
+    if missing := [key for key in req_keys if not (raw.get(key) if truthy else key in raw)]:
+      raise RecipeError(f"{where}: needs {', '.join(missing)}")
+    if allowed is not None: _check_keys(raw, allowed, f"{where} ({raw.get('id') or raw.get('name')})")
+    yield where, raw
+_TYPE_RULES = {
+    "bind.remove": (lambda raw: plain_text(raw["keys"]) and ("optional" not in raw or isinstance(raw["optional"], bool)),
+                    "keys must be one line of text and optional true or false"),
+    "shell.plugins.remove": (lambda raw: _all_list(raw["ids"], lambda pid: plain_text(pid) and tiers.SHELL_ID.match(pid)) and bool(raw["ids"]),
+                             "ids must be a non-empty list of plugin ids"),
+    "file.add": (lambda raw: "mode" not in raw or _valid_mode(raw["mode"]), 'mode must be an octal string such as "0755"'),
+    "plugin.hypr": (lambda raw: tiers.plugin_file_ok(raw.get("file")), "plugin.hypr file must be a relative .lua path inside the plugin"),
+    "lua": (lambda raw: ("code" in raw) != ("source" in raw), "lua needs exactly one of code, source"),
+    "patch": (lambda raw: sum(key in raw for key in ("insert_before", "insert_after", "replace_with")) == 1,
+              "patch needs exactly one of insert_before, insert_after, replace_with"),
+    "diff": (lambda raw: ("source" in raw) != ("sources" in raw) and (
+        "sources" not in raw or (bool(raw["sources"]) and _all_list(raw["sources"], lambda path: isinstance(path, str)))),
+             "diff needs exactly one of source or a non-empty sources list of paths"),
+}
+def _check_transform(where: str, raw: dict, seen: set) -> Transform:
+  tid, ttype = raw.get("id"), raw.get("type")
+  require(tid and ttype, f"{where}: needs id and type")
+  require(plain_text(tid) and tid not in seen, f"{where}: id must be one line of text" if not plain_text(tid) else f"{where}: duplicate id {tid!r}")
+  seen.add(tid)
+  tag = f"{where} ({tid})"
+  require(ttype in REQUIRED_KEYS, f"{tag}: unknown type {ttype!r}")
+  if missing := [key for key in REQUIRED_KEYS[ttype] if key not in raw]: raise RecipeError(f"{tag}: {ttype} needs {', '.join(missing)}")
+  try:
+    if ttype in ("bind.add", "bind.replace"):
+      require(plain_text(raw["keys"]) and plain_text(raw["description"]), f"{tag}: keys and description must be one line of text")
+      require(sum(key in raw for key in ("action", "run", "lua")) == 1, f"{tag}: {ttype} needs exactly one of action, run, lua")
+      if "action" in raw: tiers.check_action(raw["action"])
+    elif ttype == "window.rule": tiers.check_window_rule(raw["match"], raw["rules"])
+    elif ttype in _TYPE_RULES: require(_TYPE_RULES[ttype][0](raw), f"{tag}: {_TYPE_RULES[ttype][1]}")
+  except ValueError as error: raise RecipeError(f"{tag}: {error}") from error
+  locked, over_theme = raw.get("locked", False), raw.get("over_theme", False)
+  for name, val, allowed in (("locked", locked, LOCKABLE), ("over_theme", over_theme, OVER_THEME)):
+    require(isinstance(val, bool), f"{tag}: {name} must be true or false")
+    require(not val or ttype in allowed, f"{tag}: {ttype} cannot be {name} (only {', '.join(sorted(allowed))})")
+  require(not (over_theme and locked), f"{tag}: locked already wins over the theme; drop over_theme")
+  options = {key: val for key, val in raw.items() if key not in ("id", "type", "required", "locked", "over_theme")}
+  return Transform(tid, ttype, bool(raw.get("required", False)), options, locked or ttype == "shell.plugins.remove", over_theme)
+def _check_plugins(raw_list) -> tuple[list, set]:
+  plugins, seen = [], set()
+  script_ok = lambda val: plain_text(val) and not val.startswith("/") and ".." not in Path(val).parts
+  allowed = {"id", "repo", "commit", "section", "index", "note", "setup", "teardown"}
+  for where, raw in _iter_tables(raw_list, "plugin", ("id", "repo", "commit"), allowed, truthy=True):
+    pid = raw["id"]
+    require(_match(r"[0-9a-f]{40}", raw["commit"]), f"{where} ({pid}): commit must be a full 40-character sha, so the pin is exact")
+    require(isinstance(pid, str) and tiers.SHELL_ID.fullmatch(pid) and pid not in seen, f"{where}: bad or duplicate plugin id {pid!r}")
+    seen.add(pid)
+    require(plain_text(raw["repo"]) and ("note" not in raw or isinstance(raw["note"], str)), f"{where} ({pid}): invalid repo or note")
+    require("section" not in raw or raw["section"] in BAR_SECTIONS, f"{where} ({pid}): section must be one of {', '.join(sorted(BAR_SECTIONS))}")
+    require("index" not in raw or (type(raw["index"]) is int and raw["index"] >= 0), f"{where} ({pid}): index must be a whole number")
+    require(all(step not in raw or script_ok(raw[step]) for step in ("setup", "teardown")) and ("teardown" not in raw or "setup" in raw),
+            f'{where} ({pid}): setup/teardown is a script inside the plugin, and teardown needs setup')
+    plugins.append(dict(raw))
+  return plugins, seen
 def load(path) -> Recipe:
   path = Path(path).resolve()
-  try:
-    data = tomllib.loads(path.read_text())
-  except (OSError, tomllib.TOMLDecodeError) as error:
-    raise RecipeError(f"cannot read recipe {path}: {error}") from error
-
+  try: data = tomllib.loads(path.read_text())
+  except (OSError, tomllib.TOMLDecodeError) as error: raise RecipeError(f"cannot read recipe {path}: {error}") from error
   meta = data.get("flavor", {})
-  name = meta.get("name")
-  if not name:
-    raise RecipeError("recipe needs [flavor] name = \"...\"")
-  if not plain_text(name):
-    raise RecipeError("[flavor] name must be one line of text")
-
-  recipe = Recipe(name=name, path=path, omarchy=meta.get("omarchy", ""))
-  seen = set()
-  for index, raw in enumerate(data.get("transform", [])):
-    where = f"transform #{index + 1}"
-    tid = raw.get("id")
-    ttype = raw.get("type")
-    if not tid or not ttype:
-      raise RecipeError(f"{where}: needs id and type")
-    if not plain_text(tid):
-      raise RecipeError(f"{where}: id must be one line of text")
-    if tid in seen:
-      raise RecipeError(f"{where}: duplicate id {tid!r}")
-    seen.add(tid)
-    if ttype not in REQUIRED_KEYS:
-      raise RecipeError(f"{where} ({tid}): unknown type {ttype!r}")
-    missing = [key for key in REQUIRED_KEYS[ttype] if key not in raw]
-    if missing:
-      raise RecipeError(f"{where} ({tid}): {ttype} needs {', '.join(missing)}")
-    if ttype in ("bind.add", "bind.replace"):
-      if sum(k in raw for k in ("action", "run", "lua")) != 1:
-        raise RecipeError(f"{where} ({tid}): {ttype} needs exactly one of action, run, lua")
-      if "action" in raw:
-        try:
-          tiers.check_action(raw["action"])
-        except ValueError as error:
-          raise RecipeError(f"{where} ({tid}): {error}") from error
-    if ttype == "plugin.hypr" and not tiers.plugin_file_ok(raw.get("file")):
-      raise RecipeError(f"{where} ({tid}): plugin.hypr file must be a relative .lua path inside the plugin, "
-                        f"got {raw.get('file')!r}")
-    if ttype == "window.rule":
-      try:
-        tiers.check_window_rule(raw["match"], raw["rules"])
-      except ValueError as error:
-        raise RecipeError(f"{where} ({tid}): {error}") from error
-    if ttype == "lua" and ("code" in raw) == ("source" in raw):
-      raise RecipeError(f"{where} ({tid}): lua needs exactly one of code, source")
-    if ttype == "diff":
-      sources = raw.get("sources")
-      if ("source" in raw) == (sources is not None):
-        raise RecipeError(f"{where} ({tid}): diff needs exactly one of source, sources")
-      if sources is not None and (not isinstance(sources, list) or not sources or not all(isinstance(x, str) for x in sources)):
-        raise RecipeError(f"{where} ({tid}): sources must be a non-empty list of paths")
-    if ttype == "patch" and sum(k in raw for k in ("insert_before", "insert_after", "replace_with")) != 1:
-      raise RecipeError(f"{where} ({tid}): patch needs exactly one of insert_before, insert_after, replace_with")
-    locked = raw.get("locked", False)
-    if not isinstance(locked, bool):
-      raise RecipeError(f"{where} ({tid}): locked must be true or false")
-    if locked and ttype not in LOCKABLE:
-      raise RecipeError(f"{where} ({tid}): {ttype} cannot be locked (only {', '.join(sorted(LOCKABLE))})")
-    over_theme = raw.get("over_theme", False)
-    if not isinstance(over_theme, bool):
-      raise RecipeError(f"{where} ({tid}): over_theme must be true or false")
-    if over_theme and ttype not in OVER_THEME:
-      raise RecipeError(f"{where} ({tid}): {ttype} cannot be over_theme (only {', '.join(sorted(OVER_THEME))})")
-    if over_theme and locked:
-      raise RecipeError(f"{where} ({tid}): locked already wins over the theme; drop over_theme")
-    options = {k: v for k, v in raw.items() if k not in ("id", "type", "required", "locked", "over_theme")}
-    recipe.transforms.append(Transform(tid, ttype, bool(raw.get("required", False)), options,
-                                       locked or ttype == "shell.plugins.remove", over_theme))
-    reason = tiers.code_reason(ttype, options)
-    if reason:
-      recipe.code_transforms.append((tid, reason))
-
-  # Declarative unless the recipe says otherwise (see tiers.py).
-  code = meta.get("code", False)
-  if not isinstance(code, bool):
-    raise RecipeError("[flavor] code must be true or false")
-  recipe.code = code
+  require(isinstance(meta, dict) and meta.get("name") and plain_text(meta["name"]), "[flavor] name must be one line of text")
+  require(isinstance(code := meta.get("code", False), bool), "[flavor] code must be true or false")
+  recipe, seen = Recipe(name=meta["name"], path=path, omarchy=meta.get("omarchy", ""), code=code), set()
+  for where, raw in _iter_tables(data.get("transform", []), "transform"):
+    recipe.transforms.append(transform := _check_transform(where, raw, seen))
+    if reason := tiers.code_reason(transform.type, transform.options): recipe.code_transforms.append((transform.id, reason))
+  recipe.defaults, recipe.locked = check_user_table("defaults", data.get("defaults", {})), check_user_table("locked", data.get("locked", {}))
+  if overlap := set(recipe.defaults) & set(recipe.locked): raise RecipeError(f"keys in both [defaults] and [locked]: {', '.join(sorted(overlap))}")
+  for bg in (table["background"] for table in (recipe.defaults, recipe.locked) if "background" in table):
+    parts = Path(os.path.normpath(bg)).parts
+    require(parts and parts[0] not in RESERVED_BG and parts[0] != "..", f"background {bg!r} collides with reserved metadata files")
+    require(recipe.resolve_source(bg).is_file(), f"background {bg} is not a file in the recipe's directory")
+  if (recipe.defaults.get("apps") or {}).get("tuis"): recipe.code_transforms.append(("defaults.apps.tuis", "adds a TUI launcher that runs a shell command"))
   if recipe.code_transforms and not code:
-    listed = "; ".join(f"{tid} {reason}" for tid, reason in recipe.code_transforms)
-    raise RecipeError(f"these transforms run code: {listed}. A flavor that runs code is trusted like a "
-                      "package; add code = true to [flavor] to allow it")
-  seen_plugins = set()
-  for index, raw in enumerate(data.get("plugin", [])):
-    where = f"plugin #{index + 1}"
-    if not isinstance(raw, dict):
-      raise RecipeError(f"{where}: must be a table")
-    missing = [key for key in ("id", "repo", "commit") if not raw.get(key)]
-    if missing:
-      raise RecipeError(f"{where}: needs {', '.join(missing)}")
-    if not re.fullmatch(r"[0-9a-f]{40}", str(raw["commit"])):
-      raise RecipeError(f"{where} ({raw['id']}): commit must be a full 40-character sha, so the pin is exact")
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", str(raw["id"])):
-      raise RecipeError(f"{where}: bad plugin id {raw['id']!r}")
-    if raw["id"] in seen_plugins:
-      raise RecipeError(f"{where}: duplicate plugin {raw['id']!r}")
-    seen_plugins.add(raw["id"])
-    unknown = set(raw) - {"id", "repo", "commit", "section", "index", "note", "setup", "teardown"}
-    if unknown:
-      raise RecipeError(f"{where} ({raw['id']}): unknown keys {', '.join(sorted(unknown))}")
-    for step in ("setup", "teardown"):
-      if step in raw and not (plain_text(raw[step]) and not raw[step].startswith("/")
-                              and ".." not in Path(raw[step]).parts):
-        raise RecipeError(f"{where} ({raw['id']}): {step} is a script inside the plugin, such as \"scripts/enable\"")
-    if "teardown" in raw and "setup" not in raw:
-      raise RecipeError(f"{where} ({raw['id']}): teardown undoes a setup, so it needs one")
-    recipe.plugins.append(dict(raw))
-
+    reasons = "; ".join(f"{tid} {reason}" for tid, reason in recipe.code_transforms)
+    raise RecipeError(f"these transforms run code: {reasons}. A flavor that runs code is trusted like a package; add code = true to [flavor] to allow it")
+  recipe.plugins, seen_plugins = _check_plugins(data.get("plugin", []))
   checked = check_packages(data.get("package", []))
-  recipe.packages = [p for p in checked if not p.get("remove")]
-  recipe.drops = [p["name"] for p in checked if p.get("remove")]
-  recipe.suites = check_suites(data.get("suite", []), {p["name"] for p in recipe.packages}, seen_plugins)
-
-  # plugin.hypr loads a file from a plugin the user consents to, so the
-  # plugin must be one of this recipe's own.
-  for t in recipe.transforms:
-    if t.type == "plugin.hypr" and t.get("plugin") not in seen_plugins:
-      raise RecipeError(f"{t.id}: plugin.hypr names {t.get('plugin')!r}, which is not a [[plugin]] of this recipe")
-
-  # Per-user settings: [defaults] once, at a user's first login on the
-  # flavor (the user's later choice stays); [locked] at every login.
-  recipe.defaults = check_user_table("defaults", data.get("defaults", {}))
-  recipe.locked = check_user_table("locked", data.get("locked", {}))
-  for table in (recipe.defaults, recipe.locked):
-    if "background" in table and not recipe.resolve_source(table["background"]).is_file():
-      raise RecipeError(f"background {table['background']} is not a file in the recipe's directory")
+  recipe.packages, recipe.drops = [pkg for pkg in checked if not pkg.get("remove")], [pkg["name"] for pkg in checked if pkg.get("remove")]
+  recipe.suites = check_suites(data.get("suite", []), {pkg["name"] for pkg in recipe.packages}, seen_plugins)
+  for transform in (item for item in recipe.transforms if item.type == "plugin.hypr"):
+    require(transform.get("plugin") in seen_plugins, f"{transform.id}: plugin.hypr names {transform.get('plugin')!r}, which is not a [[plugin]] of this recipe")
   recipe.system = check_system(data.get("system", {}))
   return recipe
-
-
-PORT_RULE = re.compile(r"[1-9][0-9]{0,4}(:[1-9][0-9]{0,4})?/(tcp|udp)")
-UNIT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9@._-]*")
-UNIT_KINDS = (".service", ".socket", ".timer", ".path")
-
-
 def check_system(table) -> dict:
-  """[system]: the machine around Omarchy. Data like the rest: umami turns
-  each key into systemd's own settings, records what was there, and
-  `umami remove` puts it back."""
-  if not isinstance(table, dict):
-    raise RecipeError("[system] must be a table")
-  unknown = set(table) - {"boot", "sleep", "services", "groups", "timezone", "channel", "firewall", "wake_on_lan"}
-  if unknown:
-    raise RecipeError(f"[system]: unknown keys {', '.join(sorted(unknown))}")
-  system = {}
-  if "boot" in table:
-    if table["boot"] not in ("console", "desktop"):
-      raise RecipeError('[system] boot is "console" or "desktop"')
-    if table["boot"] == "console":
-      system["boot"] = "console"
-  if "sleep" in table:
-    if not isinstance(table["sleep"], bool):
-      raise RecipeError("[system] sleep is true or false")
-    if not table["sleep"]:
-      system["sleep"] = False
-  groups = table.get("groups", [])
-  if not (isinstance(groups, list) and all(isinstance(g, str) and re.fullmatch(r"[a-z_][a-z0-9_-]*", g) for g in groups)):
-    raise RecipeError("[system] groups is a list of group names, such as \"docker\"")
-  if groups:
-    system["groups"] = list(groups)
-  if "timezone" in table:
-    tz = table["timezone"]
-    if not (isinstance(tz, str) and re.fullmatch(r"[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*", tz)):
-      raise RecipeError('[system] timezone is a zone such as "Europe/Amsterdam"')
-    system["timezone"] = tz
-  if "channel" in table:
-    if table["channel"] not in ("stable", "rc", "edge"):
-      raise RecipeError('[system] channel is "stable", "rc" or "edge"')
-    system["channel"] = table["channel"]
-  if "firewall" in table:
-    firewall = table["firewall"]
-    allow = firewall.get("allow", []) if isinstance(firewall, dict) else None
-    if not (isinstance(firewall, dict) and not set(firewall) - {"allow"} and isinstance(allow, list)
-            and all(isinstance(r, str) and PORT_RULE.fullmatch(r)
-                    and all(int(n) <= 65535 for n in r.split("/")[0].split(":")) for r in allow)):
-      raise RecipeError('[system] firewall has allow, a list of ports such as "443/tcp" or "60000:61000/udp"')
-    if allow:
-      system["firewall"] = {"allow": list(allow)}
-  if "wake_on_lan" in table:
-    if not isinstance(table["wake_on_lan"], bool):
-      raise RecipeError("[system] wake_on_lan is true or false")
-    if table["wake_on_lan"]:
-      system["wake_on_lan"] = True
-  services = table.get("services", {})
-  if not isinstance(services, dict) or set(services) - {"enable", "disable"}:
-    raise RecipeError("[system] services has enable and disable lists")
-  seen = set()
+  require(isinstance(table, dict), "[system] must be a table")
+  _check_keys(table, {"boot", "sleep", "services", "groups", "timezone", "channel", "firewall", "wake_on_lan"}, "[system]")
+  system, services, seen = {}, table.get("services", {}), set()
+  for key, valid, msg, keep, convert in (
+      ("boot", lambda val: val in ("console", "desktop"), '[system] boot is "console" or "desktop"', lambda val: val == "console", lambda val: val),
+      ("sleep", lambda val: isinstance(val, bool), "[system] sleep is true or false", lambda val: not val, lambda val: val),
+      ("timezone", lambda val: _match(r"[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*", val), '[system] timezone is a zone such as "Europe/Amsterdam"', lambda _: True, lambda val: val),
+      ("channel", lambda val: val in ("stable", "rc", "edge"), '[system] channel is "stable", "rc" or "edge"', lambda _: True, lambda val: val),
+      ("wake_on_lan", lambda val: isinstance(val, bool), "[system] wake_on_lan is true or false", bool, lambda val: val),
+      ("groups", lambda val: _all_list(val, lambda grp: _match(r"[a-z_][a-z0-9_-]*", grp)),
+       '[system] groups is a list of group names, such as "docker"', bool, list),
+      ("firewall", lambda val: isinstance(val, dict) and not set(val) - {"allow"} and _all_list(val.get("allow", []), _port_ok),
+       '[system] firewall has allow, a list of ports such as "443/tcp" or "60000:61000/udp"', lambda val: bool(val.get("allow")), lambda val: {"allow": list(val["allow"])}),
+  ):
+    if key in table:
+      require(valid(table[key]), msg)
+      if keep(table[key]): system[key] = convert(table[key])
+  require(isinstance(services, dict) and not set(services) - {"enable", "disable"}, "[system] services has enable and disable lists")
   for action in ("enable", "disable"):
     names = services.get(action, [])
-    if not (isinstance(names, list) and all(isinstance(n, str) and UNIT_NAME.fullmatch(n) for n in names)):
-      raise RecipeError(f"[system] services.{action} must be a list of systemd unit names")
-    units = [n if n.endswith(UNIT_KINDS) else n + ".service" for n in names]
-    if seen & set(units):
-      raise RecipeError(f"[system] services: {', '.join(sorted(seen & set(units)))} is both enabled and disabled")
+    require(_all_list(names, lambda u: _match(r"[A-Za-z0-9][A-Za-z0-9@._-]*", u)), f"[system] services.{action} must be a list of systemd unit names")
+    units = [unit if unit.endswith(UNIT_KINDS) else unit + ".service" for unit in names]
+    require(not (seen & set(units)), f"[system] services: {', '.join(sorted(seen & set(units)))} is both enabled and disabled")
     seen |= set(units)
-    if units:
-      system.setdefault("services", {})[action] = units
+    if units: system.setdefault("services", {})[action] = units
   return system
-
-
-SETTING_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
-POWER_PROFILES = ("power-saver", "balanced", "performance")
-
-
 def check_user_table(name: str, table) -> dict:
-  """[defaults] or [locked]: a user's theme, bar, and the settings Omarchy
-  has a command for. [defaults] also takes [defaults.apps]."""
-  if not isinstance(table, dict):
-    raise RecipeError(f"[{name}] must be a table")
-  keys = {"theme", "bar", "font", "background", "terminal", "browser", "editor", "text_size", "idle", "power_profile"}
-  unknown = set(table) - keys - ({"apps"} if name == "defaults" else set())
-  if unknown:
-    raise RecipeError(f"[{name}]: unknown keys {', '.join(sorted(unknown))}")
-  if "theme" in table and not (isinstance(table["theme"], str) and table["theme"].strip()):
-    raise RecipeError(f"[{name}] theme must be a theme name")
-  if "bar" in table:
-    check_bar_defaults(table["bar"], name)
-  if "font" in table and not plain_text(table["font"]):
-    raise RecipeError(f"[{name}] font must be a font name, as omarchy font list shows it")
-  if "background" in table and not (plain_text(table["background"]) and not table["background"].startswith("/")):
-    raise RecipeError(f"[{name}] background must be an image or video in the recipe's directory")
-  for key in ("terminal", "browser", "editor"):
-    if key in table and not (isinstance(table[key], str) and SETTING_NAME.fullmatch(table[key])):
-      raise RecipeError(f"[{name}] {key} must be a name, as omarchy default {key} takes it")
-  if "text_size" in table and not (type(table["text_size"]) is int and 8 <= table["text_size"] <= 40):
-    raise RecipeError(f"[{name}] text_size must be a size in pixels, 8 to 40")
-  if "power_profile" in table and table["power_profile"] not in POWER_PROFILES:
-    raise RecipeError(f"[{name}] power_profile is one of {', '.join(POWER_PROFILES)}")
-  if "idle" in table:
-    idle = table["idle"]
-    if not (isinstance(idle, dict) and idle and not set(idle) - {"screensaver", "lock"}
-            and all(type(v) is int and v >= 0 for v in idle.values())):
-      raise RecipeError(f"[{name}.idle] has screensaver and lock, in seconds (0 turns it off)")
-  if "apps" in table:
-    check_apps(table["apps"])
+  require(isinstance(table, dict), f"[{name}] must be a table")
+  user_keys = {"theme", "bar", "font", "background", "terminal", "browser", "editor", "text_size", "idle", "power_profile"}
+  _check_keys(table, user_keys | ({"apps"} if name == "defaults" else set()), f"[{name}]")
+  idle_ok = lambda val: isinstance(val, dict) and bool(val) and not set(val) - {"screensaver", "lock"} and all(type(s) is int and s >= 0 for s in val.values())
+  for key, valid, msg in [
+      ("theme", lambda val: isinstance(val, str) and plain_text(val) and plain_text(val.strip()) and not val.strip().startswith("-"), "theme must be a theme name"),
+      ("font", plain_text, "font must be a font name, as omarchy font list shows it"),
+      ("background", lambda val: plain_text(val) and not val.startswith("/"), "background must be an image or video in the recipe's directory"),
+      ("text_size", lambda val: type(val) is int and 8 <= val <= 40, "text_size must be a size in pixels, 8 to 40"),
+      ("power_profile", lambda val: val in POWER_PROFILES, f"power_profile is one of {', '.join(POWER_PROFILES)}"),
+      ("idle", idle_ok, "idle has screensaver and lock, in seconds (0 turns it off)"),
+      *((key, lambda val: _match(r"[a-z0-9][a-z0-9_-]*", val), f"{key} must be a name, as omarchy default {key} takes it") for key in ("terminal", "browser", "editor")),
+  ]:
+    require(key not in table or valid(table[key]), f"[{name}] {msg}")
+  if "bar" in table: check_bar_defaults(table["bar"], name)
+  if "apps" in table: check_apps(table["apps"])
   return dict(table)
-
-
 def check_apps(apps):
-  """[defaults.apps]: launchers. hide takes entries out of the app launcher;
-  webapps and tuis add them, with Omarchy's own installers; open says which
-  app opens a kind of file or link."""
-  if not isinstance(apps, dict) or set(apps) - {"hide", "webapps", "tuis", "open"}:
-    raise RecipeError("[defaults.apps] has hide, webapps, tuis and open")
+  require(isinstance(apps, dict) and not set(apps) - {"hide", "webapps", "tuis", "open"}, "[defaults.apps] has hide, webapps, tuis and open")
   opens = apps.get("open", {})
-  if not (isinstance(opens, dict) and all(MIME_TYPE.fullmatch(k) and isinstance(v, str) and DESKTOP_ID.fullmatch(v)
-                                          for k, v in opens.items())):
-    raise RecipeError('[defaults.apps.open] maps a type to an app, such as "application/pdf" = "org.gnome.Papers.desktop"')
-  launcher = lambda v: plain_text(v) and "/" not in v
-  hide = apps.get("hide", [])
-  if not (isinstance(hide, list) and all(launcher(n) for n in hide)):
-    raise RecipeError("[defaults.apps] hide is a list of launcher names, such as \"YouTube\"")
-  for entry in apps.get("webapps", []):
-    if not (isinstance(entry, dict) and set(entry) == {"name", "url", "icon"} and launcher(entry["name"])
-            and plain_text(entry["url"]) and entry["url"].startswith("https://") and plain_text(entry["icon"])):
-      raise RecipeError("[defaults.apps] webapps entries need name, an https url and icon")
-  for entry in apps.get("tuis", []):
-    if not (isinstance(entry, dict) and set(entry) == {"name", "command", "style", "icon"} and launcher(entry["name"])
-            and plain_text(entry["command"]) and entry["style"] in ("float", "tile") and plain_text(entry["icon"])):
-      raise RecipeError("[defaults.apps] tuis entries need name, command, style (float or tile) and icon")
-
-
-MIME_TYPE = re.compile(r"[a-z]+/[A-Za-z0-9][A-Za-z0-9.+_-]*")
-DESKTOP_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.desktop")
-BAR_SECTIONS = {"left", "centerBegin", "center", "centerEnd", "tray", "right"}
-
-
+  require(isinstance(opens, dict) and all(
+      _match(r"[a-z]+/[A-Za-z0-9][A-Za-z0-9.+_-]*", m) and _match(r"[A-Za-z0-9][A-Za-z0-9._-]*\.desktop", a) for m, a in opens.items()),
+      '[defaults.apps.open] maps a type to an app, such as "application/pdf" = "org.gnome.Papers.desktop"')
+  launcher = lambda val: plain_text(val) and "/" not in val and not val.startswith("-") and val not in (".", "..")
+  icon_ok = lambda val: plain_text(val) and not val.startswith("-") and ("://" not in val or val.startswith("https://"))
+  list_of = lambda key, pred, msg: require(_all_list(apps.get(key, []), pred), f"[defaults.apps] {msg}")
+  list_of("hide", launcher, 'hide is a list of launcher names, such as "YouTube"')
+  list_of("webapps", lambda e: isinstance(e, dict) and set(e) == {"name", "url", "icon"} and launcher(e["name"])
+          and plain_text(e["url"]) and e["url"].startswith("https://") and icon_ok(e["icon"]),
+          "webapps entries need name, an https url and icon")
+  list_of("tuis", lambda e: isinstance(e, dict) and set(e) == {"name", "command", "style", "icon"} and launcher(e["name"])
+          and plain_text(e["command"]) and e["style"] in ("float", "tile") and icon_ok(e["icon"]),
+          "tuis entries need name, command, style (float or tile) and icon")
 def check_bar_defaults(bar, name="defaults"):
-  """[defaults.bar] or [locked.bar]: widgets to take off the bar, add, move, and configure."""
-  if not isinstance(bar, dict):
-    raise RecipeError(f"[{name}.bar] must be a table")
-  unknown = set(bar) - {"remove", "add", "move", "set"}
-  if unknown:
-    raise RecipeError(f"[{name}.bar]: unknown keys {', '.join(sorted(unknown))}")
-  remove = bar.get("remove", [])
-  if not (isinstance(remove, list) and all(isinstance(i, str) and i for i in remove)):
-    raise RecipeError(f"[{name}.bar] remove must be a list of widget ids")
+  require(isinstance(bar, dict), f"[{name}.bar] must be a table")
+  _check_keys(bar, {"remove", "add", "move", "set"}, f"[{name}.bar]")
+  require(_all_list(bar.get("remove", []), lambda wid: plain_text(wid) and not wid.startswith("-")),
+          f"[{name}.bar] remove must be a list of widget ids")
   for kind in ("add", "move"):
-    for entry in bar.get(kind, []):
-      if not isinstance(entry, dict) or set(entry) - {"id", "section", "index"} or not plain_text(entry.get("id")) \
-              or entry.get("section") not in BAR_SECTIONS:
-        raise RecipeError(f"[{name}.bar] {kind} entries need id and a section ({', '.join(sorted(BAR_SECTIONS))}), optional index")
-      if "index" in entry and not (type(entry["index"]) is int and entry["index"] >= 0):
-        raise RecipeError(f"[{name}.bar] {kind} index must be a whole number")
-  for entry in bar.get("set", []):
-    if not isinstance(entry, dict) or set(entry) != {"id", "key", "value"} or not isinstance(entry["value"], str) \
-            or not (plain_text(entry["id"]) and plain_text(entry["key"])):
-      raise RecipeError(f"[{name}.bar] set entries need id, key and a string value")
-
-
-PACKAGE_NAME = re.compile(r"^[a-z0-9@_+][a-z0-9@._+-]*$")
-COMMAND_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
-SUITE_ARG = re.compile(r"^-{0,2}[A-Za-z0-9][A-Za-z0-9._=-]*$")
-
-
+    entries = bar.get(kind, [])
+    ok = lambda e: isinstance(e, dict) and not set(e) - {"id", "section", "index"} and plain_text(e.get("id")) and e.get("section") in BAR_SECTIONS
+    require(_all_list(entries, ok), f"[{name}.bar] {kind} entries need id and a section ({', '.join(sorted(BAR_SECTIONS))}), optional index")
+    require(all("index" not in e or (type(e["index"]) is int and e["index"] >= 0) for e in entries), f"[{name}.bar] {kind} index must be a whole number")
+  set_ok = lambda e: isinstance(e, dict) and set(e) == {"id", "key", "value"} and isinstance(e["value"], str) and plain_text(e["id"]) and plain_text(e["key"])
+  require(_all_list(bar.get("set", []), set_ok), f"[{name}.bar] set entries need id, key and a string value")
 def check_packages(raw_list) -> list:
-  """[[package]]: a package from a pacman repository this machine already
-  trusts (signed, in pacman.conf), installed by `umami flavor`. Never the
-  AUR, a file or a URL: only a name, which pacman resolves. With
-  remove = true, an app Omarchy installed that the flavor leaves out."""
-  if not isinstance(raw_list, list):
-    raise RecipeError("[[package]] must be a list of tables")
   packages, seen = [], set()
-  for index, raw in enumerate(raw_list):
-    where = f"package #{index + 1}"
-    if not isinstance(raw, dict) or not isinstance(raw.get("name"), str) or not PACKAGE_NAME.match(raw["name"]):
-      raise RecipeError(f"{where}: needs a package name")
-    unknown = set(raw) - {"name", "note", "remove"}
-    if unknown:
-      raise RecipeError(f"{where} ({raw['name']}): unknown keys {', '.join(sorted(unknown))}")
-    if raw["name"] in seen:
-      raise RecipeError(f"{where}: duplicate package {raw['name']!r}")
-    if not isinstance(raw.get("remove", False), bool):
-      raise RecipeError(f"{where} ({raw['name']}): remove is true or false")
-    seen.add(raw["name"])
+  for where, raw in _iter_tables(raw_list, "package"):
+    require(_match(r"[a-z0-9@_+][a-z0-9@._+-]*", name := raw.get("name")), f"{where}: needs a package name")
+    _check_keys(raw, {"name", "note", "remove"}, f"{where} ({name})")
+    require(name not in seen and isinstance(raw.get("remove", False), bool), f"{where}: duplicate or invalid package {name!r}")
+    seen.add(name)
     packages.append(dict(raw))
   return packages
-
-
 def check_suites(raw_list, packages: set, plugins: set) -> list:
-  """[[suite]]: a package's own installer for a set of shell plugins, run as
-  each user after they say yes. The command must belong to one of the
-  recipe's [[package]]s, so the code that runs is the package's; the flavor
-  only names its steps (install, update after the package changes,
-  uninstall when a flavor without it takes over), as plain arguments."""
-  if not isinstance(raw_list, list):
-    raise RecipeError("[[suite]] must be a list of tables")
-  suites, seen = [], set()
-  for index, raw in enumerate(raw_list):
-    where = f"suite #{index + 1}"
-    if not isinstance(raw, dict):
-      raise RecipeError(f"{where}: must be a table")
-    missing = [k for k in ("id", "package", "command", "install", "update", "uninstall") if k not in raw]
-    if missing:
-      raise RecipeError(f"{where}: needs {', '.join(missing)}")
+  suites, seen, cols = [], set(), ("id", "package", "command", "install", "update", "uninstall")
+  for where, raw in _iter_tables(raw_list, "suite", cols, {*cols, "note"}):
     sid = raw["id"]
-    if not (isinstance(sid, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", sid)):
-      raise RecipeError(f"{where}: bad suite id {sid!r}")
-    if sid in seen or sid in plugins:
-      raise RecipeError(f"{where}: duplicate id {sid!r}")
+    require(isinstance(sid, str) and tiers.SHELL_ID.fullmatch(sid) and sid not in seen and sid not in plugins, f"{where}: bad or duplicate suite id {sid!r}")
     seen.add(sid)
-    unknown = set(raw) - {"id", "package", "command", "install", "update", "uninstall", "note"}
-    if unknown:
-      raise RecipeError(f"{where} ({sid}): unknown keys {', '.join(sorted(unknown))}")
-    if raw["package"] not in packages:
-      raise RecipeError(f"{where} ({sid}): package {raw['package']!r} is not a [[package]] of this recipe")
-    if not (isinstance(raw["command"], str) and COMMAND_NAME.match(raw["command"])):
-      raise RecipeError(f"{where} ({sid}): command must be a bare command name")
+    require(raw["package"] in packages, f"{where} ({sid}): package {raw['package']!r} is not a [[package]] of this recipe")
+    require(_match(r"[a-z0-9][a-z0-9._-]*", raw["command"]), f"{where} ({sid}): command must be a bare command name")
     for step in ("install", "update", "uninstall"):
-      args = raw[step]
-      if not (isinstance(args, list) and args and all(isinstance(a, str) and SUITE_ARG.match(a) for a in args)):
-        raise RecipeError(f"{where} ({sid}): {step} must be a non-empty list of plain arguments")
+      require(bool(raw[step]) and _all_list(raw[step], lambda arg: _match(r"-{0,2}[A-Za-z0-9][A-Za-z0-9._=-]*", arg)),
+              f"{where} ({sid}): {step} must be a non-empty list of plain arguments")
     suites.append(dict(raw))
   return suites

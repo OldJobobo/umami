@@ -1,8 +1,11 @@
 import contextlib
+import errno
 import io
 import json
 import os
+import shutil
 import subprocess
+import sys
 import tempfile
 import textwrap
 import time
@@ -10,11 +13,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+if __package__ in (None, ""):
+  sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 from umami import user
 from umami.recipe import RecipeError, load
 
-# Stand-ins for Omarchy's commands: each logs its arguments, and the validator
-# refuses a plugin whose manifest says "invalid".
 FAKES = {
     "omarchy-plugin-validate": 'echo "validate $*" >> "$FAKE_LOG"; ! grep -q invalid "$1/manifest.json"',
     "omarchy-plugin-enable": 'echo "enable $*" >> "$FAKE_LOG"',
@@ -23,6 +27,18 @@ FAKES = {
     "omarchy-notification-send": 'echo "notify $*" >> "$FAKE_LOG"',
     "omarchy-theme-set": 'echo "theme $*" >> "$FAKE_LOG"; echo "$*" > "$FAKE_LOG.theme"',
     "omarchy-theme-current": 'cat "$FAKE_LOG.theme" 2>/dev/null || echo Unknown',
+    "omarchy-theme-bg-set": 'echo "bg $*" >> "$FAKE_LOG"; echo "$1" > "$FAKE_LOG.bg"',
+    "omarchy-theme-bg-current": 'cat "$FAKE_LOG.bg" 2>/dev/null || echo "/orig/wall.jpg"',
+    "omarchy-shell-config": (
+        'commit() {\n'
+        f'  "{sys.executable}" -c \'import json, os, sys; from pathlib import Path; '
+        'p = Path(os.environ["HOME"]) / ".config/omarchy/shell.json"; '
+        'p.parent.mkdir(parents=True, exist_ok=True); '
+        'd = json.loads(p.read_text()) if p.is_file() else {}; '
+        'd["idle"] = {**d.get("idle", {}), **json.loads(sys.argv[1])}; '
+        'p.write_text(json.dumps(d))\' "$4"\n'
+        '}'
+    ),
     "omarchy-bar": 'echo "bar $*" >> "$FAKE_LOG"; [[ $2 != *gone* ]] || { echo "omarchy-bar: could not find widget $2" >&2; exit 1; }',
     "omarchy-plugin-remove": 'echo "remove $*" >> "$FAKE_LOG"; rm -rf "$HOME/.config/omarchy/plugins/$1"',
     "omarchy-plugin-disable": 'echo "disable $*" >> "$FAKE_LOG"; [[ $1 != *missing* ]] || { echo "plugin \'$1\' is not known" >&2; exit 1; }',
@@ -35,15 +51,10 @@ FAKES = {
     "omarchy-webapp-install": 'echo "webapp $*" >> "$FAKE_LOG"; mkdir -p "$HOME/.local/share/applications"; '
                               'printf "[Desktop Entry]\\nName=%s\\n" "$1" > "$HOME/.local/share/applications/$1.desktop"',
     "omarchy-webapp-remove": 'echo "webapp-remove $*" >> "$FAKE_LOG"; rm -f "$HOME/.local/share/applications/$1.desktop"',
-    # Defaults by type, one file each in $FAKE_LOG.mime/.
     "xdg-mime": 'd="$FAKE_LOG.mime"; mkdir -p "$d"; '
                 'if [[ $1 == query ]]; then cat "$d/${3//\\//_}" 2>/dev/null; else echo "$2" > "$d/${3//\\//_}"; fi',
 }
 
-
-# The whole module runs with a throwaway home and no XDG directories, so no
-# test can reach the real one's state, launchers or config, even one that
-# forgets to set up its own; and with no flavor installed.
 _module = {}
 
 
@@ -84,12 +95,9 @@ class UserLayerTest(unittest.TestCase):
     self.saved_env = dict(os.environ)
     os.environ.update({"HOME": str(self.home), "PATH": f"{fakes}:{os.environ['PATH']}", "FAKE_LOG": str(self.log),
                        "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"})
-    # Every XDG directory falls back under the fake home, so nothing reaches
-    # the real one's launchers, state or config.
     for key in [k for k in os.environ if k.startswith("XDG_")]:
       os.environ.pop(key, None)
 
-    # A plugin repository with two commits.
     self.repo = root / "acme-dock"
     self.repo.mkdir()
     git(self.repo, "init", "-q", "-b", "main")
@@ -217,7 +225,7 @@ class UserLayerTest(unittest.TestCase):
     self.assertEqual(Path(str(self.log) + ".theme").read_text().strip(), "Nord")
 
     self.assertEqual(user.sync(self.theme_recipe("Vantablack"), shell_timeout=1), 0)
-    (Path(str(self.log) + ".theme")).write_text("Gruvbox\n")  # the user picks another
+    (Path(str(self.log) + ".theme")).write_text("Gruvbox\n")
     with contextlib.redirect_stdout(io.StringIO()):
       user.remove()
     self.assertEqual(Path(str(self.log) + ".theme").read_text().strip(), "Gruvbox")
@@ -245,7 +253,7 @@ class UserLayerTest(unittest.TestCase):
     recipe = self.settings_recipe('[defaults]\nfont = "Iosevka"\n')
     user.sync(recipe, shell_timeout=1)
     self.assertEqual(self.font(), "Iosevka")
-    Path(str(self.log) + ".font").write_text("Hack\n")  # the user picks another
+    Path(str(self.log) + ".font").write_text("Hack\n")
     user.sync(recipe, shell_timeout=1)
     self.assertEqual(self.font(), "Hack")
     with contextlib.redirect_stdout(io.StringIO()):
@@ -272,8 +280,6 @@ class UserLayerTest(unittest.TestCase):
     self.assertEqual(self.font(), "Iosevka")
 
   def test_each_change_is_undone_in_turn_across_flavors(self):
-    # A sets a theme, B another, then a new release of A changes only its
-    # bar. Removing goes back through B's theme and A's to the first one.
     theme = Path(str(self.log) + ".theme")
     theme.write_text("Nord\n")
     user.sync(self.theme_recipe("Vantablack"), shell_timeout=1)
@@ -311,7 +317,7 @@ class UserLayerTest(unittest.TestCase):
     self.assertEqual((mime / "application_pdf").read_text().strip(), "firefox.desktop")
 
   def test_login_puts_things_back_only_once_the_flavor_is_gone(self):
-    os.environ.pop("OMARCHY_PATH", None)  # a session on stock
+    os.environ.pop("OMARCHY_PATH", None)
     theme = Path(str(self.log) + ".theme")
     theme.write_text("Nord\n")
     user.sync(self.theme_recipe("Vantablack"), shell_timeout=1)
@@ -321,7 +327,7 @@ class UserLayerTest(unittest.TestCase):
     with mock.patch.object(user, "INSTALLED_RECIPE", installed), contextlib.redirect_stdout(io.StringIO()):
       user.login()
       self.assertEqual(theme.read_text().strip(), "Vantablack")
-      installed.unlink()  # umami remove ran
+      installed.unlink()
       user.login()
     self.assertEqual(theme.read_text().strip(), "Nord")
     self.log.write_text("")
@@ -330,8 +336,7 @@ class UserLayerTest(unittest.TestCase):
     self.assertNotIn("theme", self.log.read_text())
 
   def test_a_late_review_leaves_a_flavor_installed_since_alone(self):
-    # Removed, then another flavor installed before this user's review ran.
-    self.sync(self.first)  # flavor "test" installs acme.dock
+    self.sync(self.first)
     (Path(str(self.log) + ".theme")).write_text("Nord\n")
     installed = self.write_recipe(self.recipe(self.first).read_text().replace('name = "test"', 'name = "next"'))
     user.sync(installed, shell_timeout=1, assume_yes=True)
@@ -350,12 +355,12 @@ class UserLayerTest(unittest.TestCase):
     user.sync(self.settings_recipe('[defaults.apps]\nhide = ["YouTube", "Office", "NotHere"]\n'), shell_timeout=1)
     self.assertIn("NoDisplay=true", (apps / "YouTube.desktop").read_text())
     self.assertNotIn("NoDisplay=false", (apps / "YouTube.desktop").read_text())
-    self.assertIn("NoDisplay=x", (apps / "YouTube.desktop").read_text())  # another group's key stays
+    self.assertIn("NoDisplay=x", (apps / "YouTube.desktop").read_text())
     self.assertIn("NoDisplay=true", (apps / "Office.desktop").read_text())
     with contextlib.redirect_stdout(io.StringIO()):
       user.remove()
     self.assertIn("NoDisplay=false", (apps / "YouTube.desktop").read_text())
-    self.assertFalse((apps / "Office.desktop").exists())  # the system's own launcher shows again
+    self.assertFalse((apps / "Office.desktop").exists())
 
   def test_web_apps_are_added_and_removed_but_yours_are_left(self):
     apps = self.home / ".local/share/applications"
@@ -375,7 +380,6 @@ class UserLayerTest(unittest.TestCase):
   def test_the_default_theme_is_set_once(self):
     self.assertEqual(user.sync(self.theme_recipe("Vantablack")), 0)
     self.assertEqual(self.log.read_text().count("theme Vantablack"), 1)
-    # The user picks another theme; the next login leaves it alone.
     self.assertEqual(user.sync(self.theme_recipe("Vantablack")), 0)
     self.assertEqual(self.log.read_text().count("theme Vantablack"), 1)
 
@@ -413,8 +417,6 @@ class UserLayerTest(unittest.TestCase):
     self.assertNotIn("bar", self.log.read_text())
 
   def test_shell_calls_wait_longer_than_omarchy_shells_default(self):
-    # Just after a shell restart, a call can take more than the 2s
-    # omarchy-shell allows by default although it runs.
     for name in ("omarchy-plugin-disable", "omarchy-bar"):
       fake = Path(self.tmp.name) / "bin" / name
       fake.write_text('#!/bin/bash\n[[ $OMARCHY_SHELL_IPC_TIMEOUT == 30s ]] || '
@@ -441,7 +443,6 @@ class UserLayerTest(unittest.TestCase):
       self.assertEqual(user.sync(path, shell_timeout=1), 0)
     self.assertIn("bar move omarchy.clock --section left --index 0", self.log.read_text())
     self.assertIn("skipped   move acme.gone: not on your bar", out.getvalue())
-    # Done once, like the rest of the defaults: not tried again at every login.
     self.log.write_text("")
     self.assertEqual(user.sync(path, shell_timeout=1), 0)
     self.assertNotIn("bar", self.log.read_text())
@@ -473,7 +474,6 @@ class UserLayerTest(unittest.TestCase):
     path = self.write_recipe(self.BAR)
     user.sync(path, shell_timeout=1)
     self.log.write_text("")
-    # The user rearranges the bar; a new release adds one move and changes the format.
     self.write_recipe(self.BAR.replace(
         'move = [{ id = "omarchy.clock", section = "left", index = 0 }]',
         'move = [{ id = "omarchy.clock", section = "left", index = 0 }, { id = "omarchy.tray", section = "right" }]'
@@ -497,9 +497,9 @@ class UserLayerTest(unittest.TestCase):
     path = self.write_recipe('[flavor]\nname = "test"\n\n[locked]\ntheme = "Tokyo Night"\n')
     self.assertEqual(user.sync(path), 0)
     self.assertEqual(self.log.read_text().count("theme Tokyo Night"), 1)
-    user.sync(path)  # still the company theme: nothing to do
+    user.sync(path)
     self.assertEqual(self.log.read_text().count("theme Tokyo Night"), 1)
-    Path(f"{self.log}.theme").write_text("nord\n")  # the user picks another
+    Path(f"{self.log}.theme").write_text("nord\n")
     user.sync(path)
     self.assertEqual(self.log.read_text().count("theme Tokyo Night"), 2)
 
@@ -509,10 +509,8 @@ class UserLayerTest(unittest.TestCase):
     user.sync(path, shell_timeout=1)
     self.assertEqual(self.bar_calls().count("bar set omarchy.clock format HH:mm"), 2)
 
-  # ---------------------------------------------------------- switching
-
   def switch_to_a_flavor_without_the_dock(self):
-    self.sync(self.first)  # flavor "test" installs acme.dock
+    self.sync(self.first)
     mine = self.home / ".config/omarchy/plugins/me.mine"
     mine.mkdir(parents=True)
     return self.write_recipe('[flavor]\nname = "other"\n'), mine
@@ -546,7 +544,7 @@ class UserLayerTest(unittest.TestCase):
     self.log.write_text("")
     self.assertEqual(self.answering(True, path), [])
     self.assertTrue(self.installed.exists())
-    for _ in range(100):  # the terminal is launched detached
+    for _ in range(100):
       if "review" in self.log.read_text():
         break
       time.sleep(0.02)
@@ -559,12 +557,10 @@ class UserLayerTest(unittest.TestCase):
     user.save_state(state)
     self.assertEqual(self.answering(True, self.recipe(self.first), interactive=True), [])
 
-  # ------------------------------------------------------------ consent
-
   def test_at_login_an_undecided_plugin_waits_for_the_users_ok(self):
     self.assertEqual(self.sync(self.first, assume_yes=False), 0)
     self.assertFalse(self.installed.exists())
-    for _ in range(100):  # the terminal is launched detached
+    for _ in range(100):
       if "review" in self.log.read_text():
         break
       time.sleep(0.02)
@@ -580,7 +576,7 @@ class UserLayerTest(unittest.TestCase):
       user.ask = original
     self.assertFalse(self.installed.exists())
     self.log.write_text("")
-    self.assertEqual(self.sync(self.second, assume_yes=False), 0)  # a later login, a new pin
+    self.assertEqual(self.sync(self.second, assume_yes=False), 0)
     self.assertFalse(self.installed.exists())
     self.assertNotIn("review", self.log.read_text())
 
@@ -620,14 +616,171 @@ class UserLayerTest(unittest.TestCase):
     with self.assertRaises(RecipeError):
       load(self.recipe(self.first[:12]))
 
+  def test_locked_background_reads_from_locked_table_and_skips_unavailable_power_profile(self):
+    self.recipe_dir.mkdir(exist_ok=True)
+    wall = self.recipe_dir / "wall.png"
+    wall.write_bytes(b"png")
+    path = self.write_recipe('[flavor]\nname = "corp"\n\n[locked]\nbackground = "wall.png"\npower_profile = "performance"\n')
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+      self.assertEqual(user.sync(path, shell_timeout=1), 0)
+    self.assertEqual(Path(f"{self.log}.bg").read_text().strip(), str(wall.resolve()))
+    self.assertNotIn("profile", self.log.read_text())
+    self.assertIn("skipped   power profile performance", out.getvalue())
+    undo = user.load_undo()
+    self.assertEqual([entry["key"] for entry in undo], ["background"])
+    self.assertEqual(undo[0]["before"], "/orig/wall.jpg")
 
-if __name__ == "__main__":
-  unittest.main()
+  def test_locked_unavailable_power_profile_alone_records_no_undo(self):
+    path = self.write_recipe('[flavor]\nname = "corp"\n\n[locked]\npower_profile = "performance"\n')
+    with contextlib.redirect_stdout(io.StringIO()):
+      self.assertEqual(user.sync(path, shell_timeout=1), 0)
+    self.assertNotIn("profile", self.log.read_text())
+    self.assertEqual(user.load_undo(), [])
+    self.assertFalse(user.undo_file().exists())
+
+  def test_failed_setting_webapp_and_theme_roll_back_undo_entries(self):
+    fakes = Path(self.tmp.name) / "bin"
+    (fakes / "omarchy-font-set").write_text("#!/bin/bash\necho broken >&2; exit 1\n")
+    (fakes / "omarchy-font-set").chmod(0o755)
+    with contextlib.redirect_stdout(io.StringIO()):
+      user.sync(self.settings_recipe('[defaults]\nfont = "Iosevka"\n'), shell_timeout=1)
+    self.assertEqual(user.load_undo(), [])
+    self.assertFalse(user.undo_file().exists())
+
+    (fakes / "omarchy-webapp-install").write_text("#!/bin/bash\necho broken >&2; exit 1\n")
+    (fakes / "omarchy-webapp-install").chmod(0o755)
+    with contextlib.redirect_stdout(io.StringIO()):
+      user.sync(self.settings_recipe(
+          '[defaults.apps]\nwebapps = [{ name = "Broken", url = "https://broken.example.com", icon = "b.png" }]\n'),
+          shell_timeout=1)
+    self.assertEqual(user.load_undo(), [])
+    self.assertFalse(user.undo_file().exists())
+
+    (fakes / "omarchy-theme-set").write_text("#!/bin/bash\necho broken >&2; exit 1\n")
+    (fakes / "omarchy-theme-set").chmod(0o755)
+    with contextlib.redirect_stdout(io.StringIO()):
+      code = user.sync(self.theme_recipe("Broken"), shell_timeout=1)
+    self.assertEqual(code, 1)
+    self.assertEqual(user.load_undo(), [])
+    self.assertFalse(user.undo_file().exists())
+
+  def test_partial_idle_restore_preserves_user_edits_to_untouched_keys(self):
+    shell_json = self.home / ".config/omarchy/shell.json"
+    shell_json.parent.mkdir(parents=True, exist_ok=True)
+    shell_json.write_text(json.dumps({"idle": {"screensaver": 150, "lock": 300}}))
+    with contextlib.redirect_stdout(io.StringIO()):
+      self.assertEqual(user.sync(self.settings_recipe("[defaults.idle]\nscreensaver = 0\n"), shell_timeout=1), 0)
+    self.assertEqual(json.loads(shell_json.read_text())["idle"], {"screensaver": 0, "lock": 300})
+    shell_json.write_text(json.dumps({"idle": {"screensaver": 0, "lock": 600}}))
+    with contextlib.redirect_stdout(io.StringIO()):
+      user.remove()
+    self.assertEqual(json.loads(shell_json.read_text())["idle"], {"screensaver": 150, "lock": 600})
+
+  def test_multi_flavor_background_restore_walks_back_to_original(self):
+    dir_a = Path(self.tmp.name) / "flavor-a"
+    dir_b = Path(self.tmp.name) / "flavor-b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    (dir_a / "a.png").write_bytes(b"a")
+    (dir_b / "b.png").write_bytes(b"b")
+    recipe_a = dir_a / "recipe.toml"
+    recipe_b = dir_b / "recipe.toml"
+    recipe_a.write_text('[flavor]\nname = "a"\n\n[defaults]\nbackground = "a.png"\n')
+    recipe_b.write_text('[flavor]\nname = "b"\n\n[defaults]\nbackground = "b.png"\n')
+    with contextlib.redirect_stdout(io.StringIO()):
+      user.sync(recipe_a, shell_timeout=1)
+      user.sync(recipe_b, shell_timeout=1)
+    self.assertEqual(Path(f"{self.log}.bg").read_text().strip(), str((dir_b / "b.png").resolve()))
+    self.log.write_text("")
+    with contextlib.redirect_stdout(io.StringIO()):
+      user.remove()
+    self.assertEqual(Path(f"{self.log}.bg").read_text().strip(), "/orig/wall.jpg")
+    self.assertEqual([line for line in self.log.read_text().splitlines() if line.startswith("bg ")],
+                     ["bg /orig/wall.jpg"])
+    self.assertEqual(user.load_undo(), [])
+
+  def test_cross_filesystem_plugin_install_and_update_succeed_and_failed_update_rolls_back(self):
+    real_rename = os.rename
+
+    def exdev_cross_dir(src, dst, *args, **kwargs):
+      if os.path.dirname(os.fspath(src)) != os.path.dirname(os.fspath(dst)):
+        raise OSError(errno.EXDEV, "Invalid cross-device link", src, dst)
+      return real_rename(src, dst, *args, **kwargs)
+
+    with mock.patch("os.rename", side_effect=exdev_cross_dir), contextlib.redirect_stdout(io.StringIO()):
+      self.assertEqual(self.sync(self.first), 0)
+      self.assertEqual(json.loads((self.installed / "manifest.json").read_text())["version"], "1")
+      self.assertEqual(self.sync(self.second), 0)
+      self.assertEqual(json.loads((self.installed / "manifest.json").read_text())["version"], "2")
+
+    def partial_move_fail(src, dst):
+      Path(dst).mkdir(parents=True, exist_ok=True)
+      (Path(dst) / "partial").write_text("x")
+      raise OSError("disk full")
+
+    with mock.patch("shutil.move", side_effect=partial_move_fail), contextlib.redirect_stdout(io.StringIO()):
+      self.assertEqual(self.sync(self.first), 1)
+    self.assertTrue(self.installed.is_dir())
+    self.assertEqual(json.loads((self.installed / "manifest.json").read_text())["version"], "2")
+    self.assertFalse((self.installed / "partial").exists())
+    self.assertFalse((self.installed.parent / ".acme.dock.flavor-old").exists())
+    self.assertEqual(list((self.home / ".cache/umami").iterdir()), [])
+
+    real_path_rename = Path.rename
+
+    def busy_target_rename(self_path, dst):
+      if self_path == self.installed:
+        raise OSError(errno.EBUSY, "Device or resource busy", self_path, dst)
+      return real_path_rename(self_path, dst)
+
+    with mock.patch.object(Path, "rename", busy_target_rename), contextlib.redirect_stdout(io.StringIO()):
+      self.assertEqual(self.sync(self.first), 1)
+    self.assertTrue(self.installed.is_dir())
+    self.assertEqual(json.loads((self.installed / "manifest.json").read_text())["version"], "2")
+    self.assertFalse((self.installed.parent / ".acme.dock.flavor-old").exists())
+    self.assertEqual(list((self.home / ".cache/umami").iterdir()), [])
+
+  def test_updating_plugin_commit_preserves_setup_done_and_teardown(self):
+    scripts = self.repo / "scripts"
+    scripts.mkdir()
+    for name in ("enable", "disable"):
+      (scripts / name).write_text(f'#!/bin/bash\necho "{name} ran" >> "$FAKE_LOG"\n')
+      (scripts / name).chmod(0o755)
+    git(self.repo, "add", "-A")
+    git(self.repo, "commit", "-q", "-m", "scripts")
+    v1 = git(self.repo, "rev-parse", "HEAD")
+    self.write_manifest("acme.dock", "3")
+    v2 = git(self.repo, "rev-parse", "HEAD")
+    extra = 'section = "right"\nsetup = "scripts/enable"\nteardown = "scripts/disable"'
+    with contextlib.redirect_stdout(io.StringIO()):
+      self.assertEqual(user.sync(self.recipe(v1, extra), shell_timeout=1, assume_yes=True), 0)
+      self.assertEqual(user.sync(self.recipe(v2, extra), shell_timeout=1, assume_yes=True), 0)
+    self.assertEqual(json.loads((self.installed / "manifest.json").read_text())["version"], "3")
+    self.assertEqual(self.log.read_text().count("enable ran"), 1)
+    saved = user.load_state()["acme.dock"]
+    self.assertTrue(saved.get("setup_done"))
+    self.assertEqual(saved.get("teardown"), "scripts/disable")
+    with contextlib.redirect_stdout(io.StringIO()):
+      user.remove(assume_yes=True)
+    calls = self.log.read_text()
+    self.assertLess(calls.index("disable ran"), calls.index("remove acme.dock"))
+
+  def test_load_applied_migrates_safely_with_corrupt_entries(self):
+    defaults_path = user.defaults_file()
+    defaults_path.parent.mkdir(parents=True, exist_ok=True)
+    defaults_path.write_text(json.dumps({
+        "broken": "not-a-dict",
+        "bad": {"applied_at": "never", "apps": "bad", "settings": [], "before": "bad"},
+        "legacy": {"applied_at": 100, "theme": "Catppuccin", "before_theme": "Tokyonight"},
+    }))
+    loaded = user.load_applied()
+    self.assertEqual(loaded["broken"], "not-a-dict")
+    self.assertNotIn("before_theme", loaded["legacy"])
+    self.assertEqual(user.load_undo()[-1]["before"], "Tokyonight")
 
 
 class SuiteTest(unittest.TestCase):
-  """[[suite]]: a package's own plugin installer, run as the user."""
-
   def setUp(self):
     self.tmp = tempfile.TemporaryDirectory()
     root = Path(self.tmp.name)
@@ -694,9 +847,9 @@ theme = "Solitude"
     self.assertEqual(user.sync(self.recipe(), shell_timeout=1, assume_yes=True), 0)
     self.assertEqual(self.calls(), ["suite install --yes timeout=30s"])
     self.log.write_text("")
-    self.assertEqual(user.sync(self.recipe(), shell_timeout=1), 0)  # a later login
+    self.assertEqual(user.sync(self.recipe(), shell_timeout=1), 0)
     self.assertEqual(self.calls(), [])
-    self.version.write_text("0.2.5-1")  # omarchy update brought a new package
+    self.version.write_text("0.2.5-1")
     self.assertEqual(user.sync(self.recipe(), shell_timeout=1), 0)
     self.assertEqual(self.calls(), ["suite update --yes timeout=30s"])
 
@@ -780,7 +933,6 @@ class RestoreBarTest(unittest.TestCase):
            "right": [{"id": "omarchy.audio"}]}
     with tempfile.TemporaryDirectory() as tmp:
       state = Path(tmp) / "plugins.json"
-      # A record from before the undo log: one baseline for the flavor.
       (Path(tmp) / "defaults.json").write_text(json.dumps({"server": {"before_bar": self.BEFORE, "bar_done": [
           user.command_key(self.DONE[0]), user.command_key(self.DONE[1])]}}))
       fails = lambda c: subprocess.CompletedProcess(c, 1 if "omarchy.menu" in c else 0, "", "busy")
@@ -788,14 +940,16 @@ class RestoreBarTest(unittest.TestCase):
            mock.patch.object(user, "wait_for_shell", lambda t: True), mock.patch.object(user, "run_shell_call", fails):
         with contextlib.redirect_stdout(io.StringIO()):
           user.restore_defaults()
-        # The weather went back; the menu is still to do.
         self.assertEqual([c["commands"] for c in user.load_undo()], [[self.DONE[1]]])
 
   def test_entries_you_changed_since_are_left_alone(self):
-    # The user turned the menu back on, moved the clock right, and set its format.
     now = {"left": [{"id": "omarchy.menu"}, {"id": "omarchy.workspaces"}],
            "right": [{"id": "omarchy.clock", "format": "HH:mm:ss"}, {"id": "omarchy.audio"}]}
     undo, changed = user.restore_commands(self.DONE, self.BEFORE, now)
     self.assertEqual(undo, [["omarchy-plugin-enable", "omarchy.weather", "--section", "right", "--index", "0"]])
     self.assertEqual(sorted(set(changed)), ["omarchy.clock", "omarchy.menu"])
+
+
+if __name__ == "__main__":
+  unittest.main()
 

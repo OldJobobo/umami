@@ -3,14 +3,19 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import textwrap
+import types
 import unittest
-from unittest import mock
 from pathlib import Path
+from unittest import mock
 
-from umami import lua
-from umami.compose import Composer
+if __package__ in (None, ""):
+  sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from umami import ipc, lua
+from umami.compose import Composer, copy_tree
 from umami.recipe import RecipeError, UmamiError, load
 
 
@@ -22,8 +27,6 @@ def write(path: Path, text: str, mode=None):
 
 
 class Fixture(unittest.TestCase):
-  """A miniature Omarchy tree shaped like the real package."""
-
   def setUp(self):
     self.tmp = tempfile.TemporaryDirectory()
     root = Path(self.tmp.name)
@@ -40,7 +43,6 @@ class Fixture(unittest.TestCase):
         """)
     write(self.source / "default/hypr/looknfeel.lua", "hl.config({ general = { gaps_out = 10 } })\n")
     write(self.source / "default/hypr/bindings/applications.lua", 'o.bind("SUPER + RETURN", "Terminal", o.launch_terminal())\n')
-    # The package's bin/ is symlinks into /usr/bin.
     write(self.outside / "omarchy-hello", '#!/bin/bash\n# omarchy:summary=Say hello\necho "hello $*"\n', 0o755)
     write(self.outside / "omarchy-root-thing", "#!/bin/bash\nomarchy_security_require_source_root \"$0\"\n", 0o755)
     (self.source / "bin").mkdir()
@@ -312,7 +314,6 @@ class ComposeTest(Fixture):
         """)
     self.assertEqual(t["pr"]["status"], "stale")
     self.assertIn("no longer applies", t["pr"]["detail"])
-    # The hunk that still matches is not applied on its own.
     self.assertIn("gaps_out = 10", (self.dest / "default/hypr/looknfeel.lua").read_text())
 
   def test_diff_sources_use_the_first_that_applies(self):
@@ -370,6 +371,54 @@ class ComposeTest(Fixture):
     self.assertNotEqual(t["escape"]["status"], "applied")
     self.assertFalse((self.dest.parent / "escaped").exists())
 
+  def test_bind_remove_then_add_same_chord_has_no_warning_while_two_adds_warn(self):
+    _, t = self.compose("""
+            [[transform]]
+            id = "rm"
+            type = "bind.remove"
+            keys = "SUPER + RETURN"
+
+            [[transform]]
+            id = "add1"
+            type = "bind.add"
+            keys = "SUPER + RETURN"
+            description = "My Terminal"
+            run = "foot"
+
+            [[transform]]
+            id = "add2"
+            type = "bind.add"
+            keys = "SUPER + RETURN"
+            description = "Duplicate"
+            run = "kitty"
+        """)
+    self.assertEqual(t["add1"]["warnings"], [])
+    self.assertTrue(any("already bound by earlier transform add1" in w for w in t["add2"]["warnings"]))
+
+  def test_shell_plugins_replace_preserves_upstream_manifest_when_dest_exists(self):
+    write(self.source / "shell/plugins/flavor/omarchy.weather/existing.txt", "taken\n")
+    write(self.recipe_dir / "weather/manifest.json", json.dumps({"id": "omarchy.weather"}))
+    _, t = self.compose("""
+            [[transform]]
+            id = "w"
+            type = "shell.plugins.replace"
+            plugin = "omarchy.weather"
+            source = "weather"
+        """)
+    self.assertEqual(t["w"]["status"], "failed")
+    self.assertIn("already replaced", t["w"]["detail"])
+    self.assertTrue((self.dest / "shell/plugins/panels/weather/manifest.json").is_file())
+
+  def test_missing_omarchy_lua_raises_recipe_error_cleanly(self):
+    (self.source / "default/hypr/omarchy.lua").unlink()
+    with self.assertRaisesRegex(RecipeError, "default/hypr/omarchy.lua not found"):
+      self.compose("")
+
+  def test_copy_tree_missing_source_raises_recipe_error(self):
+    with self.assertRaisesRegex(RecipeError, "source directory not found"):
+      copy_tree(self.source / "does-not-exist", self.dest)
+
+
 class RecipeTest(Fixture):
   def test_unknown_type_is_rejected(self):
     with self.assertRaises(RecipeError):
@@ -379,9 +428,7 @@ class RecipeTest(Fixture):
     with self.assertRaises(RecipeError):
       self.recipe('[[transform]]\nid = "x"\ntype = "patch"\nfile = "a"\nanchor = "b"\n')
 
-
   def test_a_line_break_in_an_id_is_rejected(self):
-    # The id goes into a Lua comment; the next line would run at login.
     with self.assertRaisesRegex(RecipeError, "one line"):
       self.recipe('[[transform]]\nid = "x\\nos.execute(\'id\')"\ntype = "lua.set"\npath = "a"\nvalue = 1\n')
 
@@ -397,6 +444,90 @@ class RecipeTest(Fixture):
     except RecipeError:
       pass
     self.assertFalse(escaped.exists())
+
+  def test_tuis_require_code_flag(self):
+    body = '[defaults.apps]\ntuis = [{ name = "Top", command = "btop", style = "float", icon = "top.png" }]\n'
+    with self.assertRaisesRegex(RecipeError, "run code"):
+      self.recipe(body, code=False)
+    recipe = self.recipe(body, code=True)
+    self.assertEqual(recipe.defaults["apps"]["tuis"][0]["name"], "Top")
+
+  def test_leading_dash_is_rejected_in_names_and_options(self):
+    cases = [
+        ('[defaults.apps]\nhide = ["-YouTube"]\n', False),
+        ('[defaults.apps]\nwebapps = [{ name = "-Chat", url = "https://chat.example.com", icon = "c.png" }]\n', False),
+        ('[defaults.apps]\nwebapps = [{ name = "Chat", url = "https://chat.example.com", icon = "-c.png" }]\n', False),
+        ('[defaults.apps]\ntuis = [{ name = "-Top", command = "btop", style = "float", icon = "t.png" }]\n', True),
+        ('[defaults.apps]\ntuis = [{ name = "Top", command = "btop", style = "float", icon = "-t.png" }]\n', True),
+        ('[defaults]\ntheme = "-dark"\n', False),
+        ('[defaults]\ntheme = " -dark"\n', False),
+        ('[defaults.bar]\nremove = ["-omarchy.menu"]\n', False),
+    ]
+    for body, code in cases:
+      with self.assertRaises(RecipeError, msg=body):
+        self.recipe(body, code=code)
+
+  def test_non_https_icon_schemes_are_rejected(self):
+    for icon in ("http://example.com/i.png", "file:///etc/passwd", "javascript://x"):
+      with self.assertRaises(RecipeError):
+        self.recipe(f'[defaults.apps]\nwebapps = [{{ name = "Chat", url = "https://chat.example.com", icon = "{icon}" }}]\n')
+      with self.assertRaises(RecipeError):
+        self.recipe(f'[defaults.apps]\ntuis = [{{ name = "Top", command = "btop", style = "float", icon = "{icon}" }}]\n', code=True)
+    self.recipe('[defaults.apps]\nwebapps = [{ name = "Chat", url = "https://chat.example.com", icon = "https://example.com/i.png" }]\n')
+
+  def test_plugin_validates_section_index_and_repo(self):
+    sha = "a" * 40
+    base = f'[[plugin]]\nid = "acme.dock"\nrepo = "https://example.com/dock"\ncommit = "{sha}"\n'
+    self.assertEqual(self.recipe(base + 'section = "right"\nindex = 0\n', code=False).plugins[0]["index"], 0)
+    for bad in (
+        base + 'section = "middle"\n',
+        base + 'index = true\n',
+        base + 'index = -1\n',
+        f'[[plugin]]\nid = "acme.dock"\nrepo = "https://example.com/dock\\nbad"\ncommit = "{sha}"\n',
+    ):
+      with self.assertRaises(RecipeError, msg=bad):
+        self.recipe(bad, code=False)
+
+  def test_shell_plugins_remove_validates_ids(self):
+    for ids in ('"omarchy.weather"', '[]', '["../bad"]', '["bad id"]'):
+      with self.assertRaises(RecipeError, msg=ids):
+        self.recipe(f'[[transform]]\nid = "rm"\ntype = "shell.plugins.remove"\nids = {ids}\n')
+
+  def test_file_add_mode_requires_octal_string(self):
+    write(self.recipe_dir / "files/tool.sh", "#!/bin/bash\necho hi\n")
+    for mode_str, expected in (('"0755"', 0o755), ('"644"', 0o644)):
+      dest_dir = Path(tempfile.mkdtemp(dir=self.tmp.name))
+      report = Composer(self.recipe(f"""
+              [[transform]]
+              id = "script"
+              type = "file.add"
+              path = "bin/omarchy-tool"
+              source = "files/tool.sh"
+              mode = {mode_str}
+          """), self.source, dest_dir).run()
+      self.assertEqual(report["status"], "ok")
+      self.assertEqual((dest_dir / "bin/omarchy-tool").stat().st_mode & 0o777, expected)
+    for bad in ("444", "0o755", '"0800"'):
+      with self.assertRaisesRegex(RecipeError, "octal string"):
+        self.recipe(f"""
+            [[transform]]
+            id = "script"
+            type = "file.add"
+            path = "bin/omarchy-tool"
+            source = "files/tool.sh"
+            mode = {bad}
+        """)
+
+  def test_overlapping_defaults_and_locked_keys_are_rejected(self):
+    with self.assertRaisesRegex(RecipeError, "both"):
+      self.recipe('[defaults]\ntheme = "Nord"\n\n[locked]\ntheme = "Tokyo Night"\n', code=False)
+
+  def test_background_colliding_with_reserved_files_is_rejected(self):
+    for name in ("report.json", "removed"):
+      write(self.recipe_dir / name, "x")
+    for bg in ("recipe.toml", "report.json", "./report.json", "removed"):
+      with self.assertRaisesRegex(RecipeError, "reserved", msg=bg):
+        self.recipe(f'[defaults]\nbackground = "{bg}"\n', code=False)
 
 
 class WindowRuleTest(Fixture):
@@ -453,7 +584,6 @@ class RemovedTreeTest(unittest.TestCase):
     self.assertFalse(self.tree.exists())
 
   def test_stays_while_a_session_runs_from_it(self):
-    # Someone else's session: not the user who ran sudo.
     self.conf.write_text('export OMARCHY_PATH="/usr/share/omarchy"\n')
     (self.proc / "4242").mkdir()
     (self.proc / "4242/environ").write_bytes(b"HOME=/home/alice\0OMARCHY_PATH=" + str(self.tree).encode() + b"\0")
@@ -495,7 +625,7 @@ class TreeSwapTest(unittest.TestCase):
     self.assertFalse((self.root / "tree.new").exists())
 
   def test_a_swap_that_stopped_halfway_gets_its_tree_back(self):
-    (self.root / "tree.old").mkdir()  # renamed away, and then the machine went down
+    (self.root / "tree.old").mkdir()
     (self.root / "recipe.toml").write_text('[flavor]\nname = "t"\n')
     with mock.patch.object(self.system, "Composer", side_effect=OSError("boom")), \
          mock.patch.object(self.system, "point_at") as pointed, contextlib.redirect_stdout(io.StringIO()):
@@ -513,15 +643,12 @@ class TreeSwapTest(unittest.TestCase):
 
 
 class SystemTest(unittest.TestCase):
-  """[system] against a fake systemctl that logs and keeps unit state."""
-
   def setUp(self):
     self.tmp = tempfile.TemporaryDirectory()
     root = Path(self.tmp.name)
     self.log = root / "calls.log"
     bin_dir = root / "bin"
     bin_dir.mkdir()
-    # is-enabled answers from $WAS_<unit>, default disabled; get-default from $DEFAULT.
     (bin_dir / "systemctl").write_text(
         '#!/bin/bash\necho "$*" >> "$LOG"\n'
         'case $1 in\n'
@@ -536,13 +663,20 @@ class SystemTest(unittest.TestCase):
     (bin_dir / "gpasswd").chmod(0o755)
     (bin_dir / "getent").write_text('#!/bin/bash\nvar="MEMBERS_$2"; echo "$2:x:999:${!var}"\n')
     (bin_dir / "getent").chmod(0o755)
-    # ufw keeps its rules in $LOG.ufw; ethtool says the card supports g and is off.
     (bin_dir / "ufw").write_text('#!/bin/bash\necho "ufw $*" >> "$LOG"\n'
                                  'case $1 in\n'
                                  '  status) cat "$LOG.ufw" 2>/dev/null ;;\n'
+                                 '  show) cat "$LOG.ufw.added" 2>/dev/null ;;\n'
                                  '  allow) echo "$2 ALLOW Anywhere" >> "$LOG.ufw" ;;\n'
                                  'esac\n')
     (bin_dir / "ufw").chmod(0o755)
+    (bin_dir / "timedatectl").write_text(
+        '#!/bin/bash\necho "timedatectl $*" >> "$LOG"\n'
+        'case $1 in\n'
+        '  show) cat "$LOG.tz" 2>/dev/null || echo "${TZ_NOW:-Europe/Amsterdam}" ;;\n'
+        '  set-timezone) echo "$2" > "$LOG.tz" ;;\n'
+        'esac\n')
+    (bin_dir / "timedatectl").chmod(0o755)
     (bin_dir / "ethtool").write_text('#!/bin/bash\necho "ethtool $*" >> "$LOG"\n'
                                      '[[ $1 == -s ]] || printf "\\tSupports Wake-on: pumbg\\n\\tWake-on: d\\n"\n')
     (bin_dir / "ethtool").chmod(0o755)
@@ -582,8 +716,6 @@ class SystemTest(unittest.TestCase):
     self.assertTrue(all(path.exists() for path in self.no_sleep))
     self.log.write_text("")
     self.system.apply_system({})
-    # sshd was off: disabled, not stopped, so an SSH session doing this survives.
-    # docker was already on before the flavor: it stays. Bluetooth comes back.
     self.assertEqual(sorted(self.calls()), sorted(["disable -- sshd.service", "enable --now -- bluetooth.service",
                                                    "set-default graphical.target"]))
     self.assertFalse(self.keys_only.exists())
@@ -601,11 +733,20 @@ class SystemTest(unittest.TestCase):
 
   def test_omarchys_own_sleep_file_stays(self):
     omarchys = next(path for path in self.no_sleep)
-    omarchys.write_text("[Sleep]\nAllowSuspend=no\n")  # hardware Omarchy knows can't sleep
+    omarchys.write_text("[Sleep]\nAllowSuspend=no\n")
     self.system.apply_system({"sleep": False})
     self.system.apply_system({})
     self.assertTrue(omarchys.exists())
     self.assertFalse(any(path.exists() for path in self.no_sleep if path != omarchys))
+
+  def test_empty_no_sleep_list_cleans_up_system_json_on_remove(self):
+    for path in self.no_sleep:
+      path.write_text("[Existing]\n")
+    self.system.apply_system({"sleep": False})
+    self.assertEqual(self.system.load_system(), {"no_sleep": []})
+    self.system.apply_system({})
+    self.assertTrue(all(path.exists() for path in self.no_sleep))
+    self.assertFalse(self.system.SYSTEM.exists())
 
   def test_users_added_to_a_group_are_taken_out_again(self):
     os.environ["MEMBERS_docker"] = "bob"
@@ -613,15 +754,40 @@ class SystemTest(unittest.TestCase):
       self.system.apply_system({"groups": ["docker"]})
       self.system.apply_system({})
     calls = [l for l in self.log.read_text().splitlines() if l.startswith("gpasswd")]
-    # bob was in docker already, so he stays.
     self.assertEqual(calls, ["gpasswd -a alice docker", "gpasswd -d alice docker"])
 
   def test_only_the_ports_the_flavor_opened_are_closed(self):
-    Path(f"{self.log}.ufw").write_text("443/tcp ALLOW Anywhere\n")  # opened by hand before the flavor
+    Path(f"{self.log}.ufw").write_text("443/tcp ALLOW Anywhere\n")
     self.system.apply_system({"firewall": {"allow": ["80/tcp", "443/tcp"]}})
     self.system.apply_system({})
     calls = [l for l in self.log.read_text().splitlines() if l.startswith(("ufw allow", "ufw delete"))]
     self.assertEqual(calls, ["ufw allow 80/tcp comment umami", "ufw delete allow 80/tcp"])
+
+  def test_ufw_has_matches_exact_rule_and_checks_show_added_when_inactive(self):
+    Path(f"{self.log}.ufw").write_text("2222/tcp ALLOW Anywhere\n22/tcp ALLOW OUT Anywhere\n")
+    self.assertFalse(self.system.ufw_has("22/tcp"))
+    self.assertTrue(self.system.ufw_has("2222/tcp"))
+    Path(f"{self.log}.ufw").write_text("Status: inactive\n")
+    Path(f"{self.log}.ufw.added").write_text("Added user rules (see 'ufw status' for running firewall):\n"
+                                             "ufw allow 22/tcp\nufw limit 2222/tcp\nufw allow in 80/tcp\nufw limit in 443/tcp\n")
+    self.assertTrue(self.system.ufw_has("22/tcp"))
+    self.assertTrue(self.system.ufw_has("2222/tcp"))
+    self.assertTrue(self.system.ufw_has("80/tcp"))
+    self.assertTrue(self.system.ufw_has("443/tcp"))
+    self.assertFalse(self.system.ufw_has("222/tcp"))
+    self.assertFalse(self.system.ufw_has("8080/tcp"))
+
+  def test_timezone_switches_across_flavors_and_restores_original_on_remove(self):
+    tz_file = Path(f"{self.log}.tz")
+    self.system.apply_system({"timezone": "America/New_York"})
+    self.assertEqual(tz_file.read_text().strip(), "America/New_York")
+    self.assertEqual(self.system.load_system().get("timezone"), "Europe/Amsterdam")
+    self.system.apply_system({"timezone": "Asia/Tokyo"})
+    self.assertEqual(tz_file.read_text().strip(), "Asia/Tokyo")
+    self.assertEqual(self.system.load_system().get("timezone"), "Europe/Amsterdam")
+    self.system.apply_system({})
+    self.assertEqual(tz_file.read_text().strip(), "Europe/Amsterdam")
+    self.assertFalse(self.system.SYSTEM.exists())
 
   def test_wake_on_lan_is_put_back_as_it_was(self):
     self.system.apply_system({"wake_on_lan": True})
@@ -635,7 +801,7 @@ class SystemTest(unittest.TestCase):
     users = ["alice", "bob"]
     with mock.patch.object(self.system, "regular_users", lambda: users):
       self.system.apply_system({"groups": ["docker"]})
-      users.append("carol")  # a new account; bob was taken out of docker by hand
+      users.append("carol")
       record = self.system.load_system()
       self.system.add_to_groups({"groups": ["docker"]}, record)
     calls = [l for l in self.log.read_text().splitlines() if l.startswith("gpasswd")]
@@ -648,6 +814,14 @@ class SystemTest(unittest.TestCase):
     self.assertFalse(self.keys_only.exists())
     self.assertNotIn("enable --now -- sshd.service", self.calls())
 
+  def test_failed_set_timezone_does_not_mutate_record(self):
+    timedatectl = Path(os.environ["PATH"].split(":")[0]) / "timedatectl"
+    timedatectl.write_text('#!/bin/bash\n[[ $1 == show ]] && echo "Europe/Amsterdam" && exit 0\nexit 1\n')
+    timedatectl.chmod(0o755)
+    with self.assertRaisesRegex(UmamiError, "setting timezone"):
+      self.system.apply_system({"timezone": "UTC"})
+    self.assertFalse(self.system.SYSTEM.exists())
+
 
 class LuaTest(unittest.TestCase):
   def test_literal(self):
@@ -655,16 +829,65 @@ class LuaTest(unittest.TestCase):
                      '{ general = { gaps_out = 4, layout = "dwindle" } }')
     self.assertEqual(lua.literal(['a"b', True, 1.5]), '{ "a\\"b", true, 1.5 }')
 
+  def test_literal_escapes_control_chars_and_rejects_non_finite_floats(self):
+    self.assertEqual(lua.literal("a\rb\tc\x07d\x7fe"), '"a\\rb\\tc\\007d\\127e"')
+    for value in (float("nan"), float("inf"), float("-inf")):
+      with self.assertRaises(ValueError):
+        lua.literal(value)
+
   def test_normalize_keys(self):
     self.assertEqual(lua.normalize_keys("super+shift + return"), "SUPER + SHIFT + RETURN")
+    self.assertEqual(lua.normalize_keys("SHIFT + SUPER + F"), "SUPER + SHIFT + F")
+    self.assertEqual(lua.normalize_keys("alt + shift + ctrl + super + k"), "SUPER + CTRL + ALT + SHIFT + K")
+
+  def test_literal_bindings_and_key_expr_detect_keyboard_key(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      hypr = Path(tmp) / "default/hypr"
+      write(hypr / "keyboard.lua", "return { key = function(k) return k end }\n")
+      write(hypr / "bindings/keys.lua", """
+            local keyboard = require("default.hypr.keyboard")
+            local slash = keyboard.key("SLASH")
+            o.bind("SUPER + SHIFT + " .. keyboard.key("SLASH"), "Help", "true")
+            o.bind("SUPER + " .. slash, "Search", "true")
+          """)
+      bound = lua.literal_bindings(hypr)
+      self.assertIn("SUPER + SHIFT + SLASH", bound)
+      self.assertIn("SUPER + SLASH", bound)
+      self.assertEqual(lua.key_expr("SUPER + SHIFT + SLASH", hypr),
+                       '"SUPER + SHIFT + " .. require("default.hypr.keyboard").key("SLASH")')
+      self.assertEqual(lua.key_expr("SUPER + SLASH", hypr),
+                       '"SUPER + " .. require("default.hypr.keyboard").key("SLASH")')
+      (hypr / "keyboard.lua").unlink()
+      self.assertEqual(lua.key_expr("SUPER + SHIFT + SLASH", hypr), '"SUPER + SHIFT + SLASH"')
 
 
-if __name__ == "__main__":
-  unittest.main()
+class IpcSurfaceTest(unittest.TestCase):
+  def test_surface_ignores_comments_strings_and_nested_functions(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      write(root / "Panel.qml", """
+            Item {
+              ShellIpc {
+                target: "demo"
+                // function fakeLine(): void {} }
+                /* function fakeBlock(): void { } } */
+                property string dbl: "function fakeDbl() { } }"
+                property string sgl: 'function fakeSgl() { }'
+                property string tpl: `function fakeTpl() { }`
+                function realMethod(): void {
+                  function nestedHelper() {
+                    return 1
+                  }
+                  nestedHelper()
+                }
+                function secondMethod(): void {}
+              }
+            }
+          """)
+      self.assertEqual(ipc.surface(root), {"demo": {"realMethod", "secondMethod"}})
 
 
 class TierTest(Fixture):
-  """A flavor is declarative unless it says code = true (tiers.py)."""
 
   def test_a_declarative_flavor_composes_without_code(self):
     report, t = self.compose("""
@@ -765,8 +988,6 @@ class TierTest(Fixture):
 
 
 class LockedTest(Fixture):
-  """Defaults the user can change; locks the flavor keeps."""
-
   LOCKED = """
         [[transform]]
         id = "corners"
@@ -828,8 +1049,6 @@ class LockedTest(Fixture):
 
 
 class OverThemeTest(Fixture):
-  """Settings that win over the theme while the user still wins over them."""
-
   BODY = """
         [[transform]]
         id = "border"
@@ -892,7 +1111,6 @@ class BuiltinPatchTest(Fixture):
     builtin = {p["file"]: p["status"] for p in report["builtin"]}
     self.assertEqual(builtin["bin/omarchy-version"], "applied")
     self.assertIn('$omarchy_path != "/var/lib/umami/tree"', (self.dest / "bin/omarchy-version").read_text())
-    # Scripts this Omarchy doesn't have, or has changed, are reported, not fatal.
     self.assertEqual(builtin["bin/omarchy-channel-set"], "stale")
     self.assertEqual(report["status"], "ok")
 
@@ -909,13 +1127,21 @@ class BuiltinPatchTest(Fixture):
     self.assertIn("this machine's flavor removes it", (self.dest / "bin/omarchy-plugin-enable").read_text())
     self.assertEqual((self.dest / ".flavor/removed").read_text(), "omarchy.weather\n")
 
+  def test_plugin_enable_is_still_patched_when_omarchy_path_type_is_present(self):
+    write(self.source / "bin/omarchy-plugin-enable",
+          '#!/bin/bash\n# OMARCHY_PATH_TYPE aware\nif [[ $result == "unknown" ]]; then\n'
+          '  fail "plugin \'$id\' is not known; run: omarchy-shell shell rescanPlugins"\nfi\n', mode=0o755)
+    report, _ = self.compose("", code=False)
+    builtin = {p["file"]: p["status"] for p in report["builtin"]}
+    self.assertEqual(builtin["bin/omarchy-plugin-enable"], "applied")
+    self.assertIn("this machine's flavor removes it", (self.dest / "bin/omarchy-plugin-enable").read_text())
+
   def test_switching_channel_keeps_the_flavor_linked(self):
     write(self.source / "bin/omarchy-channel-set",
           '#!/bin/bash\nif [[ -z $dev_checkout ]]; then\n  omarchy-dev-unlink --no-reboot\n'
           '  export OMARCHY_PATH=/usr/share/omarchy\nfi\n', mode=0o755)
     report, t = self.compose("", code=False)
     statuses = [p["status"] for p in report["builtin"] if p["file"] == "bin/omarchy-channel-set"]
-    # The leaving_dev line is missing from this script; the other two apply.
     self.assertEqual(statuses, ["stale", "applied", "applied"])
     text = (self.dest / "bin/omarchy-channel-set").read_text()
     self.assertIn('[[ $OMARCHY_PATH == "/var/lib/umami/tree" ]] || omarchy-dev-unlink --no-reboot', text)
@@ -1032,8 +1258,6 @@ class InstallPackagesTest(unittest.TestCase):
     self.log = root / "pacman.log"
     bin_dir = root / "bin"
     bin_dir.mkdir()
-    # Installed: present-pkg and the ones in $INSTALLED. In a repository:
-    # repo-pkg (omarchy). Neither: aur-pkg. Required By comes from $NEEDS_<name>.
     (bin_dir / "pacman").write_text(
         '#!/bin/bash\necho "$*" >> "$PACMAN_LOG"\n'
         'case $1 in\n'
@@ -1053,9 +1277,12 @@ class InstallPackagesTest(unittest.TestCase):
     self.saved = dict(os.environ)
     os.environ.update({"PATH": f"{bin_dir}:{os.environ['PATH']}", "PACMAN_LOG": str(self.log)})
     from umami import system
+    self.system = system
     self.suites = {}
+    self.pacman_alpm_log = root / "alpm.log"
     self.patches = [mock.patch.object(system, "STATE", root), mock.patch.object(system, "PACKAGES", root / "packages.json"),
                     mock.patch.object(system, "DROPPED", root / "dropped.json"),
+                    mock.patch.object(system, "PACMAN_LOG", self.pacman_alpm_log),
                     mock.patch.object(system, "suite_users", lambda: self.suites)]
     for patch in self.patches:
       patch.start()
@@ -1074,7 +1301,6 @@ class InstallPackagesTest(unittest.TestCase):
     from umami.system import install_packages, installed_packages
     install_packages([{"name": "present-pkg"}, {"name": "repo-pkg"}], "server")
     self.assertEqual(self.installs(), ["add repo-pkg"])
-    # Only what the flavor installed is recorded, so removing it leaves present-pkg.
     self.assertEqual(installed_packages(), {"repo-pkg": "server"})
 
   def test_removing_drops_what_flavors_installed_unless_something_else_needs_it(self):
@@ -1082,7 +1308,6 @@ class InstallPackagesTest(unittest.TestCase):
     save_packages({"tool": "server", "lib": "server", "shared": "server", "gone": "zen"})
     os.environ.update({"INSTALLED": "tool lib shared", "NEEDS_lib": "tool", "NEEDS_shared": "tool other-app"})
     drop_packages(assume_yes=True)
-    # lib is needed only by tool, which goes too; shared is needed by something else.
     self.assertEqual([l for l in self.log.read_text().splitlines() if l.startswith("drop ")], ["drop lib tool"])
     self.assertEqual(installed_packages(), {"shared": "server"})
 
@@ -1110,7 +1335,6 @@ class InstallPackagesTest(unittest.TestCase):
     from umami import system
     os.environ.update({"INSTALLED": "office game libdep", "EXPLICIT": "office game", "NEEDS_game": "launcher"})
     system.drop_stock(["office", "game", "libdep", "absent"], "server", assume_yes=True)
-    # game is needed by something else; libdep came in for another package.
     self.assertEqual([l for l in self.log.read_text().splitlines() if l.startswith("drop ")], ["drop office"])
     self.assertEqual(system.dropped_packages(), {"office": "server"})
 
@@ -1124,7 +1348,7 @@ class InstallPackagesTest(unittest.TestCase):
 
   def test_a_package_someone_else_installed_meanwhile_is_not_the_flavors(self):
     from umami.system import install_packages, installed_packages
-    os.environ["DATE_repo_pkg"] = "Mon Jan 05 10:00:00 2026"  # pacman says it was there before this install
+    os.environ["DATE_repo_pkg"] = "Mon Jan 05 10:00:00 2026"
     install_packages([{"name": "repo-pkg"}], "server")
     self.assertEqual(installed_packages(), {})
 
@@ -1134,6 +1358,62 @@ class InstallPackagesTest(unittest.TestCase):
     os.environ.update({"INSTALLED": "tool", "DATE_tool": "Tue Feb 10 09:00:00 2026"})
     drop_packages(assume_yes=True)
     self.assertFalse(any(l.startswith("drop ") for l in self.log.read_text().splitlines()))
+
+  def test_upgraded_package_is_dropped_while_removed_and_reinstalled_is_kept(self):
+    self.system.save_packages({
+        "upgraded-pkg": {"flavor": "server", "installed": "Mon Jan 05 10:00:00 2026"},
+        "replaced-pkg": {"flavor": "server", "installed": "Mon Jan 05 10:00:00 2026"},
+    })
+    self.pacman_alpm_log.write_text(
+        "[2026-02-10T09:00:00+0000] [ALPM] upgraded upgraded-pkg (1.0-1 -> 1.1-1)\n"
+        "[2026-01-20T08:00:00+0000] [ALPM] removed replaced-pkg (1.0-1)\n"
+        "[2026-02-10T09:00:00+0000] [ALPM] installed replaced-pkg (1.0-1)\n"
+        "[2026-02-11T09:00:00+0000] [ALPM] reinstalled replaced-pkg (1.0-1)\n")
+    os.environ.update({
+        "INSTALLED": "upgraded-pkg replaced-pkg",
+        "DATE_upgraded_pkg": "Tue Feb 10 09:00:00 2026",
+        "DATE_replaced_pkg": "Tue Feb 10 09:00:00 2026",
+    })
+    self.system.drop_packages(assume_yes=True)
+    self.assertEqual([l for l in self.log.read_text().splitlines() if l.startswith("drop ")], ["drop upgraded-pkg"])
+    self.assertEqual(self.system.installed_packages(), {})
+
+  def test_install_date_runs_in_utc_so_timezone_changes_do_not_break_tracking(self):
+    os.environ["TZ"] = "America/Los_Angeles"
+    self.system.install_packages([{"name": "repo-pkg"}], "server")
+    self.assertEqual(self.system.installed_packages(), {"repo-pkg": "server"})
+    recorded = self.system.package_record()["repo-pkg"]["installed"]
+    os.environ["TZ"] = "Asia/Tokyo"
+    os.environ["INSTALLED"] = "repo-pkg"
+    fake_pacman = Path(self.tmp.name) / "bin/pacman"
+    fake_pacman.write_text(
+        '#!/bin/bash\necho "$* TZ=$TZ" >> "$PACMAN_LOG"\n'
+        'case $1 in\n'
+        '  -Q|-Qq) [[ " $INSTALLED " == *" $3 "* ]] ;;\n'
+        '  -Qi) printf "Name            : %s\\nRequired By     : None\\nInstall Date    : %s\\n" "$3" '
+        '"$(LC_ALL=C date -d \'@1767607200\' \'+%a %b %d %H:%M:%S %Y\')" ;;\n'
+        '  -Rsp) shift 4; printf "%s\\n" "$@" ;;\n'
+        'esac\n')
+    fake_pacman.chmod(0o755)
+    self.assertEqual(self.system.install_date("repo-pkg"), "Mon Jan 05 10:00:00 2026")
+    self.assertTrue(recorded)
+    self.system.save_packages({"repo-pkg": {"flavor": "server", "installed": "Mon Jan 05 10:00:00 2026"}})
+    self.system.drop_packages(assume_yes=True)
+    self.assertIn("drop repo-pkg", self.log.read_text().splitlines())
+
+  def test_legacy_local_time_package_record_works_without_utc_flag(self):
+    os.environ["TZ"] = "America/Los_Angeles"
+    os.environ["INSTALLED"] = "legacy-pkg upgraded-legacy"
+    os.environ["DATE_legacy_pkg"] = "Mon Jan 05 02:00:00 2026"
+    os.environ["DATE_upgraded_legacy"] = "Tue Feb 10 09:00:00 2026"
+    self.pacman_alpm_log.write_text("[2026-02-10T09:00:00+0000] [ALPM] upgraded upgraded-legacy (1.0 -> 1.1)\n")
+    self.system.save_packages({
+        "legacy-pkg": {"flavor": "server", "installed": "Mon Jan 05 02:00:00 2026"},
+        "upgraded-legacy": {"flavor": "server", "installed": "Mon Feb 09 20:00:00 2026"},
+    })
+    self.system.drop_packages(assume_yes=True)
+    drops = [l for l in self.log.read_text().splitlines() if l.startswith("drop ")]
+    self.assertEqual(drops, ["drop legacy-pkg upgraded-legacy"])
 
   def test_a_package_in_no_repository_installs_nothing(self):
     from umami.system import install_packages
@@ -1148,10 +1428,168 @@ class SystemRecipeTest(PackageAndSuiteRecipeTest):
       self.load('[system.services]\nenable = ["sshd"]\ndisable = ["sshd.service"]\n')
 
   def test_a_port_is_a_number_and_a_protocol(self):
-    for rule in ("80", "80/tcp; reboot", "70000/tcp", "any"):
+    for rule in ("80", "80/tcp; reboot", "70000/tcp", "any", "61000:60000/udp"):
       with self.assertRaisesRegex(RecipeError, "firewall"):
         self.load(f'[system]\nfirewall = {{ allow = ["{rule}"] }}\n')
+    self.assertEqual(self.load('[system]\nfirewall = { allow = ["60000:61000/udp"] }\n').system["firewall"],
+                     {"allow": ["60000:61000/udp"]})
 
   def test_a_unit_is_a_name_not_a_command(self):
     with self.assertRaisesRegex(RecipeError, "unit names"):
       self.load('[system.services]\nenable = ["sshd; rm -rf /"]\n')
+
+
+class SystemLifecycleTest(unittest.TestCase):
+  def setUp(self):
+    self.tmp = tempfile.TemporaryDirectory()
+    self.root = Path(self.tmp.name)
+    from umami import system
+    self.system = system
+    self.state = self.root / "state"
+    self.stock = self.root / "stock"
+    self.conf = self.root / "omarchy.conf"
+    self.sudoers = self.root / "sudoers"
+    self.etc = self.root / "etc-umami"
+    self.proc = self.root / "proc"
+    self.proc.mkdir()
+    write(self.stock / "version", "4.5.0")
+    write(self.stock / "default/hypr/omarchy.lua", 'require("default.hypr.software-rendering")\n')
+    self.patches = [
+        mock.patch.object(system, "STATE", self.state),
+        mock.patch.object(system, "TREE", self.state / "tree"),
+        mock.patch.object(system, "REPORT", self.state / "report.json"),
+        mock.patch.object(system, "PACKAGES", self.state / "packages.json"),
+        mock.patch.object(system, "DROPPED", self.state / "dropped.json"),
+        mock.patch.object(system, "SYSTEM", self.state / "system.json"),
+        mock.patch.object(system, "REMOVED", self.state / "removed"),
+        mock.patch.object(system, "RECIPE", self.etc / "recipe.toml"),
+        mock.patch.object(system, "STOCK", self.stock),
+        mock.patch.object(system, "OMARCHY_CONF", self.conf),
+        mock.patch.object(system, "SUDOERS", self.sudoers),
+        mock.patch.object(system, "PROC", self.proc),
+        mock.patch.object(system, "require_root", lambda: None),
+        mock.patch.object(system, "package_version", lambda: "omarchy 4.5.0-1"),
+    ]
+    for patch in self.patches:
+      patch.start()
+
+  def tearDown(self):
+    for patch in self.patches:
+      patch.stop()
+    self.tmp.cleanup()
+
+  def test_flavor_rejects_symlink_escaping_recipe_directory(self):
+    outside = self.root / "secret.txt"
+    outside.write_text("secret\n")
+    recipe_dir = self.root / "bad-flavor"
+    write(recipe_dir / "recipe.toml", '[flavor]\nname = "bad"\n')
+    os.symlink(outside, recipe_dir / "leak.txt")
+    with mock.patch("os.chown"), self.assertRaisesRegex(UmamiError, "escapes"):
+      self.system.flavor(str(recipe_dir))
+    self.assertFalse(self.etc.with_name(self.etc.name + ".new").exists())
+
+  def test_flavor_preserves_existing_state_when_composition_fails(self):
+    old_recipe = '[flavor]\nname = "old"\n'
+    write(self.system.RECIPE, old_recipe)
+    write(self.system.TREE / "marker", "keep\n")
+    old_report = {"flavor": "old", "status": "ok"}
+    write(self.system.REPORT, json.dumps(old_report))
+    old_conf = f'export OMARCHY_PATH="{self.system.TREE}"\nexport OMARCHY_PATH_TYPE="flavor"\n'
+    write(self.conf, old_conf)
+
+    bad = self.root / "failing-flavor"
+    write(bad / "recipe.toml", """
+          [flavor]
+          name = "broken"
+          code = true
+
+          [[transform]]
+          id = "must-exist"
+          type = "file.remove"
+          path = "default/hypr/missing.lua"
+          required = true
+        """)
+    with mock.patch("os.chown"), mock.patch.object(self.system, "snapshot", lambda *_: None), \
+         mock.patch.object(self.system, "hypr_session", lambda: None), contextlib.redirect_stdout(io.StringIO()):
+      code = self.system.flavor(str(bad))
+    self.assertEqual(code, 2)
+    self.assertEqual(self.system.RECIPE.read_text(), old_recipe)
+    self.assertTrue((self.system.TREE / "marker").is_file())
+    self.assertEqual(json.loads(self.system.REPORT.read_text()), old_report)
+    self.assertEqual(self.conf.read_text(), old_conf)
+    self.assertFalse(self.etc.with_name(self.etc.name + ".new").exists())
+
+  def test_disable_acquires_state_lock(self):
+    entered = []
+    real_lock = self.system.state_lock
+
+    @contextlib.contextmanager
+    def tracking_lock():
+      entered.append(True)
+      with real_lock():
+        yield
+
+    with mock.patch.object(self.system, "state_lock", tracking_lock), contextlib.redirect_stdout(io.StringIO()):
+      self.assertEqual(self.system.disable(), 0)
+    self.assertEqual(entered, [True])
+    self.assertEqual(self.system.configured_path(), str(self.stock))
+
+  def test_remove_resets_conf_and_cleans_metadata_even_if_drop_packages_fails(self):
+    write(self.system.RECIPE, '[flavor]\nname = "old"\n')
+    write(self.system.TREE / "marker", "x\n")
+    write(self.system.REPORT, json.dumps({"flavor": "old", "status": "ok"}))
+    write(self.conf, f'export OMARCHY_PATH="{self.system.TREE}"\nexport OMARCHY_PATH_TYPE="flavor"\n')
+    with mock.patch.object(self.system, "snapshot", lambda *_: None), \
+         mock.patch.object(self.system, "hypr_session", lambda: None), \
+         mock.patch.object(self.system, "apply_system", lambda *_: []), \
+         mock.patch.object(self.system, "reinstall", lambda *_: True), \
+         mock.patch.object(self.system, "drop_packages", side_effect=UmamiError("removing pkg failed")), \
+         contextlib.redirect_stdout(io.StringIO()):
+      with self.assertRaisesRegex(UmamiError, "removing pkg failed"):
+        self.system.remove(assume_yes=True)
+    self.assertEqual(self.system.configured_path(), str(self.stock))
+    self.assertFalse(self.system.RECIPE.exists())
+    self.assertFalse(self.system.REPORT.exists())
+    self.assertFalse(self.system.TREE.exists())
+
+  def test_configured_path_handles_quotes_spaces_and_last_assignment(self):
+    self.conf.write_text(
+        '# export OMARCHY_PATH="/ignored"\n'
+        "export OMARCHY_PATH='/opt/first path/'\n"
+        'OMARCHY_PATH="/opt/my omarchy/" # trailing comment\n')
+    self.assertEqual(self.system.configured_path(), "/opt/my omarchy")
+    self.conf.write_text("export OMARCHY_PATH='/opt/single quoted path/'\n")
+    self.assertEqual(self.system.configured_path(), "/opt/single quoted path")
+    self.conf.unlink()
+    self.assertEqual(self.system.configured_path(), str(self.stock))
+
+  def test_suite_users_skips_symlinked_and_fifo_plugins_json(self):
+    alice_home = self.root / "home/alice"
+    mallory_home = self.root / "home/mallory"
+    fifo_home = self.root / "home/fifo"
+    write(alice_home / ".local/state/umami/plugins.json", json.dumps({"suite:shibumi": {"package": "shibumi-shell"}}))
+    target = self.root / "outside.json"
+    write(target, json.dumps({"suite:evil": {"package": "evil-pkg"}}))
+    (mallory_home / ".local/state/umami").mkdir(parents=True)
+    os.symlink(target, mallory_home / ".local/state/umami/plugins.json")
+    (fifo_home / ".local/state/umami").mkdir(parents=True)
+    os.mkfifo(fifo_home / ".local/state/umami/plugins.json")
+    users = [
+        types.SimpleNamespace(pw_name="alice", pw_uid=1000, pw_dir=str(alice_home)),
+        types.SimpleNamespace(pw_name="mallory", pw_uid=1001, pw_dir=str(mallory_home)),
+        types.SimpleNamespace(pw_name="fifo", pw_uid=1002, pw_dir=str(fifo_home)),
+    ]
+    with mock.patch("pwd.getpwall", return_value=users):
+      self.assertEqual(self.system.suite_users(), {"shibumi-shell": ["alice"]})
+
+  def test_session_env_decodes_ansi_c_and_keeps_raw_backslashes(self):
+    fake_out = subprocess.CompletedProcess([], 0, stdout="EDITOR=$'omarchy-launch-editor --inline'\nX=a\\b\n", stderr="")
+    pw = types.SimpleNamespace(pw_dir="/home/alice")
+    with mock.patch("pwd.getpwuid", return_value=pw), mock.patch.object(self.system, "_run_as", return_value=fake_out):
+      env = self.system.session_env("alice", 1000)
+    self.assertEqual(env["EDITOR"], "omarchy-launch-editor --inline")
+    self.assertEqual(env["X"], "a\\b")
+
+
+if __name__ == "__main__":
+  unittest.main()

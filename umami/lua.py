@@ -27,21 +27,20 @@ def nested(path: str, value) -> dict:
 def normalize_keys(keys: str) -> str:
   parts = [part.strip().upper() for part in keys.split("+")]
   return " + ".join([*sorted(parts[:-1], key=lambda mod: (_MOD_RANK.get(mod, 9), mod)), parts[-1]])
-def literal_bindings(hypr_dir: Path) -> dict:
-  found = {}
+def scan_hypr(hypr_dir: Path) -> tuple[dict, dict, str]:
+  found, syms, chunks, has_kb = {}, {}, [], (hypr_dir / "keyboard.lua").is_file()
   for path in sorted(hypr_dir.rglob("*.lua")):
     text, rel = path.read_text(errors="replace"), path.relative_to(hypr_dir.parent.parent)
+    chunks.append(text)
+    if has_kb: syms.update({sym.upper(): sym for sym in _KEY_CALL.findall(text)})
     key_vars = dict(_KEY_VAR.findall(text))
     for lit, prefix, direct, var in _BIND.findall(text):
-      if lit or direct or var in key_vars:
-        found.setdefault(normalize_keys(lit or ((prefix or "") + (direct or key_vars[var]))), rel)
-  return found
-def key_expr(keys: str, hypr_dir: Path) -> str:
-  if (hypr_dir / "keyboard.lua").is_file():
-    parts = [part.strip() for part in keys.split("+")]
-    syms = {sym.upper(): sym for path in sorted(hypr_dir.rglob("*.lua")) for sym in _KEY_CALL.findall(path.read_text(errors="replace"))}
-    if sym := syms.get(parts[-1].upper()):
-      call = f'require("default.hypr.keyboard").key({literal(sym)})'
-      prefix = " + ".join(parts[:-1])
-      return f'{literal(prefix + " + ")} .. {call}' if prefix else call
+      if lit or direct or var in key_vars: found.setdefault(normalize_keys(lit or ((prefix or "") + (direct or key_vars[var]))), rel)
+  return found, syms, "\n".join(chunks)
+def literal_bindings(hypr_dir: Path) -> dict: return scan_hypr(hypr_dir)[0]
+def key_expr(keys: str, hypr_dir: Path, syms: dict | None = None) -> str:
+  parts = [part.strip() for part in keys.split("+")]
+  if sym := (scan_hypr(hypr_dir)[1] if syms is None else syms).get(parts[-1].upper()):
+    call, prefix = f'require("default.hypr.keyboard").key({literal(sym)})', " + ".join(parts[:-1])
+    return f'{literal(prefix + " + ")} .. {call}' if prefix else call
   return literal(keys)

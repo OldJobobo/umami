@@ -395,6 +395,44 @@ class ComposeTest(Fixture):
     self.assertEqual(t["add1"]["warnings"], [])
     self.assertTrue(any("already bound by earlier transform add1" in w for w in t["add2"]["warnings"]))
 
+  def test_hypr_scan_is_cached_across_binds_and_invalidated_on_hypr_edit(self):
+    with mock.patch("umami.lua.scan_hypr", wraps=lua.scan_hypr) as spy:
+      _, t = self.compose("""
+            [[transform]]
+            id = "set1"
+            type = "lua.set"
+            path = "general.gaps_out"
+            value = 4
+
+            [[transform]]
+            id = "b1"
+            type = "bind.remove"
+            keys = "SUPER + RETURN"
+
+            [[transform]]
+            id = "b2"
+            type = "bind.add"
+            keys = "SUPER + H"
+            description = "Left"
+            run = "true"
+
+            [[transform]]
+            id = "edit"
+            type = "patch"
+            file = "default/hypr/bindings/applications.lua"
+            anchor = 'o.bind("SUPER + RETURN"'
+            insert_before = 'o.bind("SUPER + Z", "Extra", "true") '
+
+            [[transform]]
+            id = "b3"
+            type = "bind.replace"
+            keys = "SUPER + Z"
+            description = "Replaced extra"
+            run = "true"
+        """)
+    self.assertEqual(t["b3"]["status"], "applied")
+    self.assertEqual(spy.call_count, 2)
+
   def test_shell_plugins_replace_preserves_upstream_manifest_when_dest_exists(self):
     write(self.source / "shell/plugins/flavor/omarchy.weather/existing.txt", "taken\n")
     write(self.recipe_dir / "weather/manifest.json", json.dumps({"id": "omarchy.weather"}))

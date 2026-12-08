@@ -64,7 +64,7 @@ class Composer:
   LIVE_TREE, BUILTIN_PATCHES = LIVE_TREE, BUILTIN_PATCHES
   def __init__(self, recipe: Recipe, source: Path, dest: Path):
     self.recipe, self.source, self.dest = recipe, Path(source).resolve(), Path(dest).resolve()
-    self.results, self.unbound_keys, self.added_keys = [], set(), {}
+    self.results, self.unbound_keys, self.added_keys, self._hypr = [], set(), {}, None
     self._lua = {"default": ([], []), "locked": ([], []), "over_theme": ([], [])}
   def inside(self, relative: str) -> Path:
     path = (self.dest / relative).resolve()
@@ -130,11 +130,13 @@ class Composer:
     code = ('do\n  local file = (os.getenv("HOME") or "") .. ' + lua.literal(path)
             + '\n  local handle = io.open(file, "r")\n  if handle then\n    handle:close()\n    pcall(dofile, file)\n  end\nend')
     self.add_lua(transform, f"{transform.get('plugin')}'s {transform.get('file')}, if installed", code, result)
+  def _hypr_index(self):
+    if self._hypr is None: self._hypr = lua.scan_hypr(self.dest / "default/hypr")
+    return self._hypr
   def t_lua_set(self, transform, result):
     try: chunk = f"hl.config({lua.literal(lua.nested(transform.get('path'), transform.get('value')))})"
     except ValueError as error: raise RecipeError(str(error)) from error
-    leaf = transform.get("path").split(".")[-1]
-    if not any(leaf in path.read_text(errors="replace") for path in (self.dest / "default/hypr").rglob("*.lua")):
+    if (leaf := transform.get("path").split(".")[-1]) not in self._hypr_index()[2]:
       result.warnings.append(f"{leaf} is not set anywhere in Omarchy's defaults; Hyprland validates it at load")
     self.add_lua(transform, f"lua.set {transform.get('path')}", chunk, result)
   def _dispatcher(self, transform) -> str:
@@ -144,9 +146,9 @@ class Composer:
       return tiers.action_lua(action)
     return transform.get("lua") if "lua" in transform.options else lua.literal(transform.get("run"))
   def _bind_info(self, transform):
-    keys, hypr = transform.get("keys"), self.dest / "default/hypr"
-    norm, bound = lua.normalize_keys(keys), lua.literal_bindings(hypr)
-    return keys, norm, lua.key_expr(keys, hypr), bound, norm in self.added_keys or (norm in bound and norm not in self.unbound_keys)
+    keys, (bound, syms, _) = transform.get("keys"), self._hypr_index()
+    norm = lua.normalize_keys(keys)
+    return keys, norm, lua.key_expr(keys, self.dest / "default/hypr", syms), bound, norm in self.added_keys or (norm in bound and norm not in self.unbound_keys)
   def _bind_emit(self, transform, result, fn, expr, norm):
     self.add_lua(transform, f"{transform.type} {transform.get('keys')}",
                  f"{fn}({expr}, {lua.literal(transform.get('description'))}, {self._dispatcher(transform)})", result)
@@ -289,8 +291,7 @@ class Composer:
     ):
       chunks, owners = self._lua[key]
       if not chunks: continue
-      mod = f"default.hypr.{Path(target).stem}"
-      hooked = None
+      mod, hooked = f"default.hypr.{Path(target).stem}", None
       if anchor is None and (toggles := self.dest / LOCKED_ENTRY).is_file():
         toggles.write_text(toggles.read_text().rstrip("\n") + f'\n\n-- umami: the flavor\'s locked settings\nrequire("{mod}")\n')
         hooked = LOCKED_ENTRY
@@ -317,8 +318,7 @@ class Composer:
   def builtin_patches(self) -> list:
     results = []
     for rel, why, path_type, old, new in self.BUILTIN_PATCHES:
-      path = self.dest / rel
-      text = path.read_text(errors="replace") if path.is_file() else ""
+      text = path.read_text(errors="replace") if (path := self.dest / rel).is_file() else ""
       if path_type and "OMARCHY_PATH_TYPE" in text: status = "upstream"
       elif text.count(old) == 1:
         path.write_text(text.replace(old, new.format(tree=self.LIVE_TREE)))
@@ -337,6 +337,7 @@ class Composer:
       except Stale as error: result.status, result.detail = "stale", str(error)
       except (RecipeError, OSError, ValueError) as error: result.status, result.detail = "failed", str(error)
       self.results.append(result)
+      if any(p.startswith("default/hypr") or p == "default" for p in result.changed): self._hypr = None
     self.check_bar_removals()
     self.write_lua()
     builtin, blocking = self.builtin_patches(), [res for res in self.results if res.required and res.status in ("stale", "failed")]

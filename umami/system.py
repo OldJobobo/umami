@@ -198,7 +198,7 @@ def flavor(flavor: str, assume_yes: bool = False) -> int:
     print(ui.one_line(report))
     _finish_tree(new)
     enable(quiet=True)
-    for line in [*apply_system(recipe.system), *([note] if (note := channel_note(recipe.system)) else [])]: print(line)
+    for line in [*apply_system(recipe.system), *([note] if (note := channel_note(recipe.system)) else [])]: print(ui.tint_action(line))
     drop_stock(recipe.drops, recipe.name, assume_yes)
     reloaded = bool(live and "ok" in _run_as(live[0], {**_user_env(live[1]), "HYPRLAND_INSTANCE_SIGNATURE": live[2]},
                                               ["hyprctl", "dispatch", f"hl.dsp.exec_cmd([[{SELF} refresh]])"]).stdout)
@@ -512,7 +512,7 @@ def remove(assume_yes: bool = False) -> int:
   if session := hypr_session():
     _run_as(session[0], session_env(session[0], session[1]), [SELF, "user-sync", "--remove", "--all", *(["--yes"] if assume_yes else [])], capture=False)
   ui.say(("Everyone else" if session else "Each user") + " gets their theme, bar and settings back at their next login.")
-  for line in apply_system({}): print(line)
+  for line in apply_system({}): print(ui.tint_action(line))
   if reinstall(sorted(dropped_packages())): save_dropped({})
   pkg_error = None
   try: drop_packages(assume_yes)
@@ -533,12 +533,15 @@ def status(as_json: bool = False) -> int:
   configured, session = configured_path(), os.environ.get("OMARCHY_PATH", "")
   report = json.loads(REPORT.read_text()) if REPORT.is_file() else None
   if as_json: return print(json.dumps({"next_boot": configured, "this_session": session or None, "report": report}, indent=2)) or 0
-  if not report: return ui.say("No flavor yet. Pick one with: sudo umami flavor <name>") or 0
-  labels = {str(TREE): "the flavor", str(STOCK): "stock Omarchy, no flavor", "": "unknown"}
-  now, boot = labels.get(session.rstrip("/"), f"{session} (a dev checkout)"), labels.get(configured.rstrip("/"), f"{configured} (a dev checkout)")
-  where = (f"The next boot runs {boot} (this shell doesn't say what the session runs)" if not session
-           else f"This session runs {now}, and so does the next boot" if session.rstrip("/") == configured.rstrip("/")
-           else f"This session runs {now}; from the next boot, {boot}")
-  for line in [f"Flavor {report['flavor']}, {ui.tier(report)}", where, f"Composed {ui.when(report['composed_at'])} onto {ui.base(report)}: {ui.applied_count(report)} applied",
-               *ui.transform_lines(ui.problems(report)), *ui.builtin_lines(report), ui.verdict(report, done=True), *ui.next_steps(report, report["flavor"])]: ui.say(line)
+  if not report: return ui.say(f"No flavor installed. Pick one with: {ui.style('sudo umami flavor <name>', 'cyan')}") or 0
+  labels = {str(TREE): "flavor", str(STOCK): "stock Omarchy", "": "unknown"}
+  now, boot = labels.get(session.rstrip("/"), f"{session} (dev checkout)"), labels.get(configured.rstrip("/"), f"{configured} (dev checkout)")
+  where = (f"next boot: {boot} (session unknown)" if not session
+           else f"{now} (this session & next boot)" if session.rstrip("/") == configured.rstrip("/")
+           else f"{now} (this session) -> {boot} (next boot)")
+  lines = ui.header_lines(report, [("Active", where), ("Composed", f"{ui.when(report['composed_at'])} onto {ui.base(report)} ({ui.applied_count(report)} applied)")])
+  if off := ui.problems(report): lines += ["", ui.style("Needs attention:", "bold"), *ui.transform_lines(off)]
+  if builtin := ui.builtin_lines(report): lines += ["", *builtin]
+  lines += ["", ui.verdict_line(report, done=True), *ui.next_step_lines(ui.next_steps(report, report["flavor"]))]
+  for line in lines: ui.say(line)
   return 0

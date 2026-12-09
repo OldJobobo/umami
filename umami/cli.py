@@ -9,18 +9,20 @@ def note_package(report: dict, source: str):
   if Path(source).resolve() == Path(DEFAULT_SOURCE).resolve():
     report["package"] = report.get("package") or system.package_version()
 def print_report(report: dict, changes: dict | None = None, recipe_dir: str = "", verbose: bool = False):
-  lines = [f"Flavor {report['flavor']}, {ui.tier(report)} · onto {ui.base(report)}"]
+  lines = ui.header_lines(report, [("Base", ui.base(report))])
   if report["transforms"]:
-    lines += [f"Changes: {ui.applied_count(report)} {'apply' if len(report['transforms']) > 1 else 'applies'}",
+    total, ok = len(report["transforms"]), sum(1 for item in report["transforms"] if item["status"] == "applied")
+    lines += ["", ui.style(f"Changes ({ok}/{total} {'apply' if total != 1 else 'applies'}):", "bold"),
               *ui.transform_lines(report["transforms"], verbose=verbose)]
     if (notes := ui.hidden_notes(report["transforms"])) and not verbose:
-      lines.append(f"  ({ui.plural(notes, 'note')} on applied changes: --verbose shows them)")
+      lines.append(ui.style(f"  ({ui.plural(notes, 'note')} hidden; pass -v to show)", "dim"))
   lines += ui.extras(report, system.locked_items(report))
   if changes is not None:
     counts = [f"{len(changes[key])} {key}" for key in ("added", "removed", "changed") if changes[key]]
-    lines.append(f"Files against stock: {' · '.join(counts) or 'none'} (--files lists them, --diff shows the changes)")
+    lines += ["", f"{ui.style('Files vs stock:', 'bold')} {', '.join(counts) or 'none'}  {ui.style('(--files to list, --diff to inspect)', 'dim')}"]
+  if builtin := ui.builtin_lines(report): lines += ["", *builtin]
   steps = ui.next_steps(report, recipe_dir or report["flavor"])
-  lines += [*ui.builtin_lines(report), ui.verdict(report), *steps, *([f"Install it with: sudo umami flavor {recipe_dir}"] if not steps and recipe_dir else [])]
+  lines += ["", ui.verdict_line(report), *ui.next_step_lines(steps, recipe_dir)]
   for line in lines: ui.say(line)
 def files(root: Path) -> set:
   result = set()
@@ -33,7 +35,9 @@ def changed_files(source: Path, dest: Path) -> dict:
   return {"added": sorted(after - before), "removed": sorted(before - after),
           "changed": [path for path in sorted(before & after) if not filecmp.cmp(source / path, dest / path, shallow=False)]}
 def file_list(changes: dict) -> str:
-  return "".join(f"  {kind:<8} {path}\n" for kind in ("added", "removed", "changed") for path in changes[kind])
+  roles = {"added": "green", "removed": "red", "changed": "yellow"}
+  rows = [f"  {ui.style(f'{kind:<8}', roles[kind])} {path}" for kind in ("added", "removed", "changed") for path in changes[kind]]
+  return (ui.style("Files:", "bold") + "\n" + "\n".join(rows) + "\n") if rows else ""
 def unified(source: Path, dest: Path, changes: dict) -> str:
   added, parts = set(changes["added"]), []
   for path in changes["added"] + changes["changed"]:
@@ -79,37 +83,42 @@ def _run_user_sync(args) -> int:
   if args.remove: return user.remove(interactive=args.review, assume_yes=args.yes, dry_run=args.dry_run, everything=args.all)
   return user.sync(args.recipe, dry_run=args.dry_run, interactive=args.review, assume_yes=args.yes)
 def main(argv=None) -> int:
-  parser = argparse.ArgumentParser(prog="umami", description="Compose a flavor recipe onto stock Omarchy.")
-  sub = parser.add_subparsers(dest="command", required=True)
+  epilog = ("Examples:\n  umami status\n  umami plan examples/zen/recipe.toml\n  sudo umami flavor zen\n\n"
+            "Pass --json to plan, compose, or status for structured output.")
+  parser = argparse.ArgumentParser(prog="umami", description="Compose a flavor recipe onto stock Omarchy.",
+                                   epilog=epilog, formatter_class=argparse.RawDescriptionHelpFormatter)
+  sub = parser.add_subparsers(dest="command", metavar="<command>", required=True)
   flag = lambda *names, **kw: (names, {"action": "store_true", **kw})
-  common = ((("recipe",), {}), (("--source",), {"default": DEFAULT_SOURCE, "help": f"Omarchy tree to compose onto (default {DEFAULT_SOURCE})"}),
-            flag("--json", help=JSON_HELP), flag("-v", "--verbose", help="show each change's type and informational notes"))
+  common = ((("recipe",), {"help": "path to a flavor's recipe.toml"}),
+            (("--source",), {"default": DEFAULT_SOURCE, "help": f"Omarchy tree to compose onto (default {DEFAULT_SOURCE})"}),
+            flag("--json", help=JSON_HELP), flag("-v", "--verbose", help="show transform types and informational notes"))
   commands = [
-      ("plan", "compose into a scratch directory and show what would change", cmd_plan,
-       (*common, flag("--files", help="list the files that differ from stock"),
-        flag("--diff", help="show the full unified diff against stock"), (("--keep",), {"metavar": "DIR", "help": "keep a copy of the composed tree"}))),
-      ("compose", "compose into a new directory", cmd_compose, (*common, (("--out",), {"required": True}))),
-      ("recompose", "root: compose /etc/umami/recipe.toml onto stock into /var/lib/umami/tree",
-       lambda args: system.recompose(hook=args.hook), (flag("--hook", help="called from the pacman hook: exit 0 even when the composition fails"),)),
-      ("flavor", "root: install a flavor (a name, or a directory with recipe.toml), compose and enable it",
-       lambda args: system.flavor(args.flavor, assume_yes=args.yes),
-       ((("flavor",), {}), flag("--yes", help="remove the stock apps the flavor leaves out without asking"))),
-      ("remove", "root: remove the flavor: back to stock, its packages, plugins, theme and bar",
-       lambda args: system.remove(assume_yes=args.yes), (flag("--yes", help="remove its packages without asking"),)),
-      ("user-sync", "as your user: install the flavor's plugins (runs at login)", _run_user_sync,
-       ((("--recipe",), {"default": str(user.TREE_RECIPE), "help": "recipe to read (default: the composed tree's copy)"}),
-        flag("--dry-run", help="say what would be installed, change nothing"), flag("--yes", help="say yes to those plugins without asking"),
-        flag("--review", help="ask about plugins you haven't said yes or no to (opened for you at login)"),
-        flag("--remove", help="after umami remove: put back your theme and bar, and ask about the flavor's plugins"),
+      ("status", "show active flavor and last composition result", lambda args: system.status(as_json=args.json), (flag("--json", help=JSON_HELP),)),
+      ("plan", "preview a recipe in a scratch directory without changing the system", cmd_plan,
+       (*common, flag("--files", help="list files that differ from stock"),
+        flag("--diff", help="show full unified diff against stock"), (("--keep",), {"metavar": "DIR", "help": "keep a copy of the composed tree"}))),
+      ("flavor", "[root] install, compose, and enable a flavor", lambda args: system.flavor(args.flavor, assume_yes=args.yes),
+       ((("flavor",), {"help": "flavor name or directory containing recipe.toml"}),
+        flag("--yes", help="remove dropped stock apps without asking"))),
+      ("remove", "[root] remove the active flavor and restore stock Omarchy", lambda args: system.remove(assume_yes=args.yes),
+       (flag("--yes", help="remove flavor-installed packages without asking"),)),
+      ("recompose", "[root] recompose /etc/umami/recipe.toml onto stock Omarchy", lambda args: system.recompose(hook=args.hook),
+       (flag("--hook", help="pacman hook mode: exit 0 even if composition fails"),)),
+      ("enable", "[root] point Omarchy at the composed flavor tree (next boot)", lambda _: system.enable(), ()),
+      ("disable", "[root] point Omarchy back to stock (next boot)", lambda _: system.disable(), ()),
+      ("user-sync", "sync flavor plugins, defaults, and locks for your user", _run_user_sync,
+       ((("--recipe",), {"default": str(user.TREE_RECIPE), "help": "recipe to read (default: composed tree's copy)"}),
+        flag("--dry-run", help="preview changes without applying them"), flag("--yes", help="accept pending plugins/suites without asking"),
+        flag("--review", help="prompt for undecided plugins and suites"),
+        flag("--remove", help="restore user defaults/bar and prompt to remove flavor plugins"),
         flag("--all", help=argparse.SUPPRESS), flag("--login", help=argparse.SUPPRESS))),
-      ("system-sync", argparse.SUPPRESS, lambda _: system.system_sync(), ()),
-      ("refresh", "as your user, in your session: pick up a flavor switched live (umami flavor runs it)", lambda _: user.refresh(), ()),
-      ("enable", "root: point Omarchy at the composed tree (after reboot)", lambda _: system.enable(), ()),
-      ("disable", "root: point Omarchy back at stock (after reboot)", lambda _: system.disable(), ()),
-      ("status", "show which flavor runs, and how its last composition went", lambda args: system.status(as_json=args.json), (flag("--json", help=JSON_HELP),)),
+      ("refresh", "reload Hyprland and omarchy-shell after a live flavor switch", lambda _: user.refresh(), ()),
+      ("compose", "compose a recipe directly into an output directory", cmd_compose,
+       (*common, (("--out",), {"required": True, "help": "destination directory for the composed tree"}))),
+      ("system-sync", None, lambda _: system.system_sync(), ()),
   ]
   for name, help_text, func, specs in commands:
-    cmd = sub.add_parser(name, help=help_text)
+    cmd = sub.add_parser(name, **({"help": help_text} if help_text is not None else {}))
     for opt_names, kw in specs: cmd.add_argument(*opt_names, **kw)
     cmd.set_defaults(func=func)
   args = parser.parse_args(argv)

@@ -404,7 +404,7 @@ def ask(recipe, pending: list, suites: list = ()) -> bool:
   _print_items(f"The {recipe.name} flavor adds these plugins from the Omarchy marketplace:", pending, lambda p: f"{p['repo']} @ {p['commit'][:12]}")
   _print_items(f"The {recipe.name} flavor installs {'this plugin suite' if len(suites) == 1 else 'these plugin suites'} into your shell, with the package's own installer:",
                suites, lambda s: f"{s['command']} {' '.join(s['install'])}  (from the {s['package']} package)")
-  print("⚠️  " + WARNING.replace("\n", "\n  ") + "\n")
+  print(ui.style("WARNING:", "yellow") + " " + WARNING.replace("\n", "\n         ") + "\n")
   return ui.confirm(f"Add {'it' if len(pending) + len(suites) == 1 else 'them'}?")
 def _ask_remove_list(header: str, note: str, state: dict, ids: list) -> bool:
   print(header + "\n\n" + "\n".join(f"  {_label(pid, state)}" for pid in ids) + f"\n\n{note}\n")
@@ -512,8 +512,8 @@ def remove(interactive: bool = False, assume_yes: bool = False, dry_run: bool = 
   elif ids and not interactive and not assume_yes and not sys.stdin.isatty():
     lines.append(_wait_review("for your answer about the flavor's plugins", "--remove --review"))
   elif ids: lines += tidy(NO_FLAVOR, state, ids, dry_run=False, interactive=True, assume_yes=False, ask=(lambda *_: True) if assume_yes else ask_removal)
-  print(("removing the flavor would" + (":" if lines else " change nothing")) if dry_run else ("flavor removed" + (":" if lines else "")))
-  for line in lines: print(line)
+  print(ui.style(("removing the flavor would" + (":" if lines else " change nothing")) if dry_run else ("flavor removed" + (":" if lines else "")), "bold"))
+  for line in lines: print(ui.tint_action(line))
   return 0
 def login() -> int:
   if INSTALLED_RECIPE.exists() or os.environ.get("OMARCHY_PATH", "").rstrip("/") == str(TREE): return 0
@@ -583,7 +583,8 @@ def sync(recipe_path=TREE_RECIPE, dry_run=False, shell_timeout=60.0, interactive
   except PluginError as error:
     failed += 1
     lines.append(f"  FAILED    {error}")
-  print(f"flavor {recipe.name}: user layer\n" + ("\n".join(lines) if lines else "  nothing to do"))
+  body = "\n".join(ui.tint_action(line) for line in lines) if lines else ui.style("  nothing to do", "dim")
+  print(ui.style(f"flavor {recipe.name}: user layer", "bold") + "\n" + body)
   if (installed or failed) and not dry_run:
     msg = (f"Installed or updated: {', '.join(installed)}. " if installed else "") + (f"{failed} failed; run umami user-sync to see why." if failed else "")
     _notify(f"Flavor {recipe.name}", msg.strip())

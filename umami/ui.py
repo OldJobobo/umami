@@ -3,8 +3,25 @@ from pathlib import Path
 
 SAYS = {"applied": "applied", "drift": "applied, but check it",
         "stale": "skipped, Omarchy changed what it edits", "failed": "failed, the recipe has a mistake"}
+_ANSI = {"bold": "1", "dim": "2", "green": "32", "yellow": "33", "red": "1;31", "cyan": "36"}
+_BADGE = {"applied": ("ok", "green", ""), "drift": ("warn", "yellow", "check notes"),
+          "stale": ("skip", "yellow", "Omarchy changed target"), "failed": ("fail", "red", "recipe mistake")}
+_VERBS = {"ok": "green", "installed": "green", "updated": "green", "set": "green", "locked": "green", "restored": "green",
+          "added": "green", "hid": "green", "opens": "green", "removed": "yellow", "skipped": "yellow", "waiting": "yellow",
+          "kept": "dim", "leftover": "yellow", "would": "cyan", "FAILED": "red", "note": "dim", "opened": "green", "closed": "yellow",
+          "enabled": "green", "disabled": "yellow", "sleep": "green", "boot": "green", "timezone": "green", "wake": "green"}
 PATCH_FAILED = re.compile(r"^(?P<diff>.+?): patch failed: (?P<file>.+?):(?P<line>\d+)$")
 SETTING_KEYS = ("font", "background", "terminal", "browser", "editor", "text_size", "power_profile", "idle")
+def color_enabled(stream=None) -> bool:
+  stream = sys.stdout if stream is None else stream
+  if os.environ.get("NO_COLOR") or os.environ.get("TERM") == "dumb": return False
+  return bool(getattr(stream, "isatty", lambda: False)())
+def style(text: str, role: str, stream=None) -> str:
+  return f"\033[{_ANSI[role]}m{text}\033[0m" if role and color_enabled(stream) else text
+def tint_action(line: str) -> str:
+  if not color_enabled() or not line.startswith("  "): return line
+  head, sep, rest = line[2:].partition(" ")
+  return f"  {style(head, _VERBS[head])}{sep}{rest}" if head in _VERBS else line
 def open_regular(path: Path, text: bool = True):
   fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
   try:
@@ -56,13 +73,14 @@ def write_json(path: Path, data, unlink_empty: bool = False):
   if unlink_empty and not data: path.unlink(missing_ok=True)
   else: write_atomic(path, json.dumps(data, indent=2, sort_keys=isinstance(data, dict)) + "\n")
 def error(message: str):
-  print(("\n\033[1;31mError:\033[0m" if sys.stderr.isatty() else "Error:") + f" {message}", file=sys.stderr)
+  prefix = ("\n" if color_enabled(sys.stderr) else "") + style("Error:", "red", sys.stderr)
+  print(f"{prefix} {message}", file=sys.stderr)
 def plural(count: int, word: str) -> str: return f"{count} {word if count == 1 else word + 's'}"
 def problems(report: dict) -> list: return [item for item in report["transforms"] if item["status"] != "applied"]
 def hidden_notes(transforms: list) -> int: return sum(len(item.get("warnings") or []) for item in transforms if item["status"] == "applied")
 def base(report: dict) -> str: return report.get("package") or f"Omarchy {report.get('source_version') or '?'}"
 def tier(report: dict) -> str:
-  return f"runs code ({plural(len(c), 'transform')}), trusted like a package" if (c := report.get("code")) else "declarative: nothing in it runs as written"
+  return f"runs code: {plural(len(c), 'transform')}, trusted like a package" if (c := report.get("code")) else "declarative"
 def plainer(reason: str) -> str:
   return f"{m['diff']} doesn't fit {m['file']} near line {m['line']}" if (m := PATCH_FAILED.match(reason)) else reason
 def flags(item: dict) -> list:
@@ -73,11 +91,25 @@ def applied_count(report: dict) -> str:
 def verdict(report: dict, done: bool = False) -> str:
   if report.get("error"): return f"Not applied: composing it stopped on an error: {report['error']}"
   if report["status"] == "failed": return f"Not applied: {', '.join(report.get('blocking') or []) or 'a required change'} could not apply, and the flavor needs it."
-  if not report["transforms"]: return "Nothing to change."
+  if not report["transforms"]:
+    has_other = any(report.get(k) for k in ("defaults", "locked", "plugins", "packages", "drops", "suites", "system"))
+    return "Ready (no base-tree transforms)." if has_other else "Nothing to change."
   if not (off := problems(report)): return "Everything applied." if done else "Everything applies."
   skipped = sum(1 for item in off if item["status"] in ("stale", "failed"))
   parts = ([plural(skipped, "change") + " skipped"] if skipped else []) + ([plural(len(off) - skipped, "change") + " to check"] if len(off) > skipped else [])
   return f"Works, with {' and '.join(parts)}."
+def verdict_line(report: dict, done: bool = False) -> str:
+  role = "red" if report.get("error") or report["status"] == "failed" else ("yellow" if problems(report) else "green")
+  return f"{style('Result:', 'bold')} {style(verdict(report, done=done), role)}"
+def header_lines(report: dict, rows: list[tuple[str, str]]) -> list[str]:
+  all_rows = [("Flavor", f"{style(report['flavor'], 'bold')}  {style(f'({tier(report)})', 'dim')}"), *rows]
+  w = max(len(k) for k, _ in all_rows) + 1
+  return [f"{style(f'{k}:'.ljust(w), 'dim')} {v}" for k, v in all_rows]
+def kv_lines(title: str, rows: list[tuple[str, str]]) -> list[str]:
+  rows = [(k, v) for k, v in rows if v]
+  if not rows: return []
+  w = max(len(k) for k, _ in rows)
+  return ["", style(f"{title}:", "bold"), *(f"  {style(f'{k:<{w}}', 'dim')}  {v}" for k, v in rows)]
 def detail_lines(item: dict, verbose: bool = False) -> list:
   detail = (item.get("detail") or "").removeprefix("no longer applies: ")
   lines = [plainer(part.strip()) for part in detail.split("; ") if part.strip()]
@@ -86,8 +118,11 @@ def transform_lines(transforms: list, verbose: bool = False) -> list:
   width = min(max((len(item["id"]) for item in transforms), default=0), 34)
   lines = []
   for item in transforms:
-    facts = ([SAYS[item["status"]]] if item["status"] != "applied" else []) + [item.get("what") or item["type"], *flags(item), *([item["type"]] if verbose else [])]
-    lines += [f"  {item['id']:<{width}}  {' · '.join(facts)}", *(f"    {line}" for line in detail_lines(item, verbose))]
+    tag, role, why = _BADGE.get(item["status"], (item["status"][:4], "dim", ""))
+    facts = [item.get("what") or item["type"], *(style(f"[{f}]", "dim") for f in flags(item)), *([style(item["type"], "dim")] if verbose else [])]
+    if why: facts.append(style(f"[{why}]", role))
+    lines += [f"  {style(f'{tag:<4}', role)}  {item['id']:<{width}}  {' '.join(facts)}",
+              *(f"        {style(line, 'dim')}" for line in detail_lines(item, verbose))]
   return lines
 def when(iso: str) -> str:
   try: return datetime.datetime.fromisoformat(iso).astimezone().strftime("%b %-d, %H:%M")
@@ -99,48 +134,63 @@ def bar_summary(bar: dict) -> str:
 def suite_text(suite) -> str:
   if isinstance(suite, str): return suite
   src = suite["package"] if suite["command"] == suite["package"] else f"{suite['command']} from {suite['package']}"
-  return f"{suite['id']} ({src}'s installer)"
-def extras(report: dict, locked: list) -> list:
-  defaults = report.get("defaults") or {}
-  bar = bar_summary(defaults.get("bar") or {})
-  first = [p for p in (defaults.get("theme") and f"theme {defaults['theme']}", bar and f"bar: {bar}", *setting_parts(defaults),
-                       apps_summary(defaults.get("apps") or {}), report.get("plugins") and "plugins " + ", ".join(report["plugins"])) if p]
-  installs = [p for p in (report.get("packages") and "packages " + ", ".join(report["packages"]),
-                          report.get("suites") and "plugin suites " + ", ".join(suite_text(s) for s in report["suites"])) if p]
-  return [f"{label}: {value}" for label, value in (
-      ("At each user's first login, theirs to change afterwards", " · ".join(first)),
-      ("Installed with the flavor, each user asked before a plugin or suite", " · ".join(installs)),
-      ("Removed with the flavor, reinstalled by umami remove", ", ".join(report.get("drops") or [])),
-      ("On the machine, undone by umami remove", " · ".join(system_parts(report.get("system") or {}))),
-      ("Over any theme, though users can still change them", ", ".join(i["id"] for i in report["transforms"] if i.get("over_theme"))),
-      ("Locked, users can't change", ", ".join(locked)),
-  ) if value]
+  return f"{suite['id']} ({src}'s installer; prompted)"
+def _setting_rows(table: dict) -> list[tuple[str, str]]:
+  fmt_idle = lambda d: ", ".join(f"{name} {'off' if secs == 0 else f'{secs}s'}" for name, secs in sorted(d.items()))
+  return [(key.replace("_", " "), fmt_idle(table[key]) if key == "idle" else str(table[key])) for key in SETTING_KEYS if key in table]
 def setting_parts(table: dict) -> list:
-  return ["idle " + ", ".join(f"{name} {'off' if secs == 0 else f'{secs}s'}" for name, secs in sorted(table[key].items()))
-          if key == "idle" else f"{key.replace('_', ' ')} {table[key]}" for key in SETTING_KEYS if key in table]
-def apps_summary(apps: dict) -> str:
+  return [f"{k} {v}" for k, v in _setting_rows(table)]
+def _apps_rows(apps: dict) -> list[tuple[str, str]]:
   counts = [f"{len(apps[key])} {label}" for key, label in (("hide", "hidden"), ("webapps", "web apps added"), ("tuis", "TUIs added")) if apps.get(key)]
-  parts = (["launchers: " + ", ".join(counts)] if counts else []) + (
-      ["opens " + ", ".join(f"{mime} with {app.removesuffix('.desktop')}" for mime, app in apps["open"].items())] if apps.get("open") else [])
-  return " · ".join(parts)
-def system_parts(system: dict) -> list:
+  opens = ", ".join(f"{mime} -> {app.removesuffix('.desktop')}" for mime, app in (apps.get("open") or {}).items())
+  return [("launchers", ", ".join(counts)), ("opens", opens)]
+def _system_rows(system: dict) -> list[tuple[str, str]]:
   short = lambda units: ", ".join(unit.removesuffix(".service") for unit in units)
   svc = system.get("services") or {}
-  return [part for part in (system.get("boot") == "console" and "boots to a console (sudo systemctl start sddm for the desktop)",
-                            system.get("sleep") is False and "never sleeps", svc.get("enable") and "on: " + short(svc["enable"]),
-                            svc.get("disable") and "off: " + short(svc["disable"]), system.get("groups") and "users in " + ", ".join(system["groups"]),
-                            system.get("timezone") and f"timezone {system['timezone']}", system.get("channel") and f"expects the {system['channel']} channel",
-                            system.get("firewall") and "ports open: " + ", ".join(system["firewall"]["allow"]), system.get("wake_on_lan") and "wakes on LAN") if part]
+  svc_parts = [p for p in (svc.get("enable") and "on: " + short(svc["enable"]), svc.get("disable") and "off: " + short(svc["disable"])) if p]
+  return [
+      ("boot", "console (sudo systemctl start sddm for desktop)" if system.get("boot") == "console" else ""),
+      ("sleep", "off" if system.get("sleep") is False else ""),
+      ("services", " · ".join(svc_parts)),
+      ("groups", ", ".join(system.get("groups") or [])),
+      ("timezone", system.get("timezone") or ""),
+      ("channel", f"expects {system['channel']}" if system.get("channel") else ""),
+      ("firewall", ", ".join((system.get("firewall") or {}).get("allow") or [])),
+      ("wake", "Wake-on-LAN" if system.get("wake_on_lan") else ""),
+  ]
+def extras(report: dict, locked: list) -> list:
+  defaults = report.get("defaults") or {}
+  over = [i["id"] for i in report["transforms"] if i.get("over_theme")]
+  return [
+      *kv_lines("User defaults (first login; editable)", [
+          ("theme", defaults.get("theme") or ""), ("bar", bar_summary(defaults.get("bar") or {})),
+          *_setting_rows(defaults), *_apps_rows(defaults.get("apps") or {}),
+          ("plugins", ", ".join(report["plugins"]) + " (prompted)" if report.get("plugins") else ""),
+      ]),
+      *kv_lines("Packages & suites", [
+          ("install", ", ".join(report.get("packages") or [])),
+          ("suites", ", ".join(suite_text(s) for s in report.get("suites") or [])),
+          ("drop", ", ".join(report["drops"]) + " (reinstalled on remove)" if report.get("drops") else ""),
+      ]),
+      *kv_lines("System (undone by umami remove)", _system_rows(report.get("system") or {})),
+      *kv_lines("Overrides & locks", [
+          ("over theme", ", ".join(over) + " (user can override)" if over else ""),
+          ("locked", ", ".join(locked) + " (user cannot override)" if locked else ""),
+      ]),
+  ]
 def builtin_lines(report: dict) -> list:
   by_file = {}
   for patch in report.get("builtin") or []:
     if patch["status"] == "stale": by_file.setdefault(patch["file"], []).append(patch["why"])
-  return [f"umami's own edit to {path} no longer fits, so this may not hold: {'; '.join(whys)}" for path, whys in by_file.items()]
+  return [f"{style('Warning:', 'yellow')} umami's own edit to {path} no longer fits, so this may not hold: {'; '.join(whys)}" for path, whys in by_file.items()]
 def next_steps(report: dict, flavor: str) -> list:
   off = problems(report)
   if any(item["status"] in ("stale", "failed") for item in off):
     return ["To fix it, update or remove it in the recipe and check with: umami plan <recipe>", f"Then apply it with: sudo umami flavor {flavor}"]
-  return ["These still applied; the notes say what to look at."] if off else []
+  return ["These still applied; review the notes above."] if off else []
+def next_step_lines(steps: list, install_dir: str = "") -> list:
+  if steps: return [style("Next:", "bold"), *(f"  {step}" for step in steps)]
+  return [f"{style('Install:', 'bold')} {style(f'sudo umami flavor {install_dir}', 'cyan')}"] if install_dir else []
 def one_line(report: dict) -> str:
   head, sentence = f"umami: flavor {report['flavor']}: ", verdict(report)
   lines = [head + (sentence[0].lower() + sentence[1:] if report["status"] == "failed" else applied_count(report) + " applied")]

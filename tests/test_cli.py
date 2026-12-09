@@ -56,13 +56,33 @@ class VerdictTest(unittest.TestCase):
     self.assertNotIn("sudo", "\n".join(ui.next_steps(report("drift", status="degraded"), "x")))
 
   def test_the_error_label_is_red_only_on_a_terminal(self):
-    for tty, coloured in ((True, True), (False, False)):
-      err = io.StringIO()
-      err.isatty = lambda tty=tty: tty
-      with contextlib.redirect_stderr(err):
-        ui.error("broken")
-      self.assertEqual("\033[" in err.getvalue(), coloured)
-      self.assertIn("Error:", err.getvalue())
+    base_env = {k: v for k, v in os.environ.items() if k not in ("NO_COLOR", "TERM")}
+    with mock.patch.dict(os.environ, {**base_env, "TERM": "xterm-256color"}, clear=True):
+      for tty, coloured in ((True, True), (False, False)):
+        err = io.StringIO()
+        err.isatty = lambda tty=tty: tty
+        with contextlib.redirect_stderr(err):
+          ui.error("broken")
+        self.assertEqual("\033[" in err.getvalue(), coloured)
+        self.assertIn("Error:", err.getvalue())
+    for env in ({"NO_COLOR": "1", "TERM": "xterm-256color"}, {"TERM": "dumb"}):
+      with mock.patch.dict(os.environ, {**base_env, **env}, clear=True):
+        err = io.StringIO()
+        err.isatty = lambda: True
+        with contextlib.redirect_stderr(err):
+          ui.error("broken")
+        self.assertNotIn("\033[", err.getvalue())
+        self.assertIn("Error:", err.getvalue())
+
+  def test_verdict_distinguishes_empty_recipe_from_non_transform_recipe(self):
+    self.assertEqual(ui.verdict(report()), "Nothing to change.")
+    self.assertEqual(ui.verdict(report(plugins=["acme.dock"])), "Ready (no base-tree transforms).")
+
+  def test_transform_lines_show_accessible_status_badges(self):
+    items = report("applied", "drift", "stale", "failed")["transforms"]
+    rendered = ui.transform_lines(items)
+    for line, badge in zip(rendered, ("  ok  ", "  warn", "  skip", "  fail")):
+      self.assertTrue(line.startswith(badge), line)
 
 
 class OutputTest(Fixture):
@@ -126,6 +146,33 @@ class OutputTest(Fixture):
     code, out = self.run_cli("plan", str(self.recipe_dir / "recipe.toml"), "--source", str(self.source), "--diff")
     self.assertEqual(code, 0)
     self.assertIn("Binary files stock/assets/logo.bin and flavor/assets/logo.bin differ", out)
+
+  def test_help_hides_internal_system_sync_and_documents_json(self):
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
+      cli.main(["--help"])
+    self.assertEqual(ctx.exception.code, 0)
+    text = out.getvalue()
+    self.assertNotIn("==SUPPRESS==", text)
+    self.assertNotIn("system-sync", text)
+    self.assertIn("<command>", text)
+    self.assertIn("--json", text)
+
+  def test_status_text_uses_aligned_sections_without_ansi_when_piped(self):
+    state = Path(self.tmp.name) / "state"
+    state.mkdir()
+    (state / "report.json").write_text(json.dumps(report("applied", composed_at="2026-11-18T16:48:37+00:00")))
+    conf = state / "omarchy.conf"
+    conf.write_text(f'export OMARCHY_PATH="{system.TREE}"\n')
+    with mock.patch.object(system, "REPORT", state / "report.json"), mock.patch.object(system, "OMARCHY_CONF", conf), \
+            mock.patch.dict(os.environ, {"OMARCHY_PATH": str(system.STOCK)}):
+      code, out = self.run_cli("status")
+      self.assertEqual(code, 0)
+      self.assertNotIn("\033[", out)
+      self.assertIn("Flavor:", out)
+      self.assertIn("Active:", out)
+      self.assertIn("stock Omarchy (this session) -> flavor (next boot)", out)
+      self.assertIn("Result: Everything applied.", out)
 
 
 if __name__ == "__main__":

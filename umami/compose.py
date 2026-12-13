@@ -1,8 +1,8 @@
 import datetime, hashlib, json, os, re, shutil, subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from . import ipc, lua, tiers, ui
-from .recipe import Recipe, RecipeError, require
+from . import ipc, jsonedit, lua, tiers, ui
+from .recipe import Recipe, RecipeError, UmamiError, require
 REPORT_DIR, WRAPPED_DIR, FLAVOR_PLUGINS = ".flavor", "bin/.flavor", "shell/plugins/flavor"
 FLAVOR_LUA, LOCKED_LUA, LOCKED_ENTRY = "default/hypr/flavor.lua", "default/hypr/flavor-locked.lua", "default/hypr/toggles.lua"
 OVER_THEME_LUA, THEME_ANCHOR = "default/hypr/flavor-over-theme.lua", 'require_optional.module("omarchy.current.theme.hyprland")'
@@ -50,6 +50,8 @@ def describe(transform) -> str:
   bind_fmt = lambda: f"{opts.get('keys')}: {short(str(opts.get('description') or ''), 36)}"
   return {
       "diff": lambda: short(str(srcs[0])) + (f" (+{len(srcs) - 1} fallback)" if len(srcs) > 1 else ""),
+      "menu.add": lambda: short("add menu items " + ", ".join(opts["entries"])),
+      "json.add": lambda: short(f"add {', '.join(opts['entries'])} to {opts['file']}"),
       "window.rule": lambda: short(rule_fmt(), 60),
       "lua.set": lambda: f"{opts.get('path')} = {lua.literal(opts.get('value'))}", "bind.remove": lambda: f"unbind {opts.get('keys')}",
       "bind.add": bind_fmt, "bind.replace": bind_fmt,
@@ -115,6 +117,25 @@ class Composer:
     edits = {"insert_before": lambda val: val + anchor, "insert_after": lambda val: anchor + val, "replace_with": lambda val: val}
     target.write_text(text.replace(anchor, next(fn(transform.get(k)) for k, fn in edits.items() if k in transform.options)))
     result.changed.append(self.rel(target))
+  def _prepare_edits(self, edits, name=None):
+    files = {}
+    for edit in edits:
+      if edit.get("for_source", name) != name: continue
+      rel = jsonedit.target(edit)
+      path = self.inside(rel)
+      _need(path.is_file(), f"{rel} no longer exists upstream")
+      content = files[rel] if rel in files else path.read_text()
+      try: files[rel] = jsonedit.insert(content, edit)
+      except jsonedit.Outdated as error: raise Stale(str(error)) from error
+    return files
+  def _write_edits(self, files, result):
+    for rel, text in files.items():
+      try: self.inside(rel).write_text(text)
+      except (RecipeError, OSError) as error: raise UmamiError(f"Could not finish {result.id}. Discard this tree. {error}") from error
+      result.changed.append(rel)
+  def t_json_add(self, transform, result):
+    self._write_edits(self._prepare_edits([{"type": transform.type, **transform.options}]), result)
+  t_menu_add = t_json_add
   def t_diff(self, transform, result):
     names, reasons = transform.get("sources") or [transform.get("source")], []
     env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(self.dest.resolve().parent)}
@@ -126,8 +147,17 @@ class Composer:
         reasons.append(f"{name}: {next((line for line in check.stderr.splitlines() if line.startswith('error:')), check.stderr.strip()).removeprefix('error: ')}")
         continue
       stat = git_apply(["--numstat", "-z", src], check=True)
+      paths = [entry.split("\t", 2)[-1] for entry in stat.stdout.split("\0") if entry.strip()]
+      try: edits = self._prepare_edits(transform.get("edits", []), name)
+      except Stale as error:
+        reasons.append(f"{name}: {error}")
+        continue
+      for rel in edits:
+        require(not any(p == rel or p.startswith(rel + "/") or rel.startswith(p + "/") for p in paths),
+                f"{rel} is in both the patch and structured edits")
       git_apply([src], check=True)
-      result.changed.extend(entry.split("\t", 2)[-1] for entry in stat.stdout.split("\0") if entry.strip())
+      result.changed.extend(paths)
+      self._write_edits(edits, result)
       result.matched = name
       if len(names) > 1: result.warnings.append(f"applied {name}")
       return

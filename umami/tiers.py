@@ -18,6 +18,7 @@ _ACTION_CHECKS = {
     "menu": lambda val: bool(SHELL_ID.match(val)), "panel": lambda val: bool(SHELL_ID.match(val)),
 }
 _CODE_REASONS = {
+    "json.add": "changes an Omarchy JSON file", "menu.add": "adds entries to the Omarchy menu",
     "lua": "adds raw Lua", "diff": "applies a diff to Omarchy's files", "patch": "patches an Omarchy file",
     "file.add": "adds a file to Omarchy", "file.remove": "removes a file from Omarchy",
     "command.wrap": "wraps an Omarchy command", "command.replace": "replaces an Omarchy command",

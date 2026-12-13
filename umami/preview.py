@@ -1,7 +1,7 @@
 import difflib, os, re, shutil, stat, subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from . import compose, lua
+from . import compose, jsonedit, lua
 from .recipe import RecipeError
 
 @dataclass
@@ -65,6 +65,8 @@ class SourceIndex:
         needs_hypr = True
         if cmd := item.get("action", {}).get("omarchy"): scope.reads.add("bin/" + cmd.split()[0])
       elif kind in ("lua", "window.rule", "plugin.hypr"): continue
+      elif kind == "menu.add": scope.writes.add(jsonedit.MENU)
+      elif kind == "json.add": scope.writes.add(item.get("file"))
       elif kind == "patch": scope.writes.add(item.get("file"))
       elif kind == "file.add": scope.writes.add(item.get("path"))
       elif kind == "file.remove": scope.deletes.add(item.get("path"))
@@ -72,6 +74,7 @@ class SourceIndex:
         scope.writes.add("bin/" + item.get("command"))
         if kind == "command.wrap": scope.generated.add(compose.WRAPPED_DIR + "/" + item.get("command"))
       elif kind == "diff" and item.get("strip", 1) == 1:
+        scope.writes.update(jsonedit.target(edit) for edit in item.get("edits", []))
         for source in item.get("sources") or [item.get("source")]:
           try: path = recipe.resolve_source(source, item)
           except RecipeError: return None

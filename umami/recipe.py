@@ -1,16 +1,18 @@
-import difflib, os, re, tomllib
+import difflib, json, os, re, tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
-from . import lua, tiers
+from . import jsonedit, lua, tiers
 REQUIRED_KEYS = {
+    "json.add": ["file", "entries"], "menu.add": ["entries"],
     "file.add": ["path", "source"], "file.remove": ["path"], "patch": ["file", "anchor"], "diff": [], "lua.set": ["path", "value"], "lua": [],
     "plugin.hypr": ["plugin", "file"], "bind.add": ["keys", "description"], "bind.replace": ["keys", "description"], "bind.remove": ["keys"],
     "window.rule": ["match", "rules"], "command.wrap": ["command"], "command.replace": ["command", "source"],
     "shell.plugins.add": ["source"], "shell.plugins.remove": ["ids"], "shell.plugins.replace": ["plugin", "source"], "shell": ["source"],
 }
 OPTIONS = {
+    "json.add": {"before", "after"}, "menu.add": {"before", "after"},
     "file.add": {"mode", "upstream_sha256"}, "patch": {"insert_before", "insert_after", "replace_with"},
-    "diff": {"source", "sources", "strip"}, "lua": {"source", "code"},
+    "diff": {"source", "sources", "strip", "edits"}, "lua": {"source", "code"},
     "command.wrap": {"before", "after", "after_on_failure"}, "command.replace": {"upstream_sha256"},
     "bind.add": {"action", "run", "lua"}, "bind.replace": {"action", "run", "lua"}, "bind.remove": {"optional"},
 }
@@ -98,6 +100,27 @@ _TYPE_RULES = {
         "sources" not in raw or (bool(raw["sources"]) and _all_list(raw["sources"], lambda path: isinstance(path, str)))),
              "diff needs exactly one of source or a non-empty sources list of paths"),
 }
+def _check_edit(edit, where):
+  entries, kind = edit.get("entries"), edit.get("type")
+  require(isinstance(kind, str) and kind in ("json.add", "menu.add"), f"{where}: expected json.add or menu.add")
+  require(isinstance(entries, dict) and entries and all(plain_text(k) for k in entries), f"{where}: entries must be a nonempty table")
+  require(not ("before" in edit and "after" in edit) and all(plain_text(edit[k]) for k in ("before", "after") if k in edit),
+          f"{where}: choose one before or after key")
+  try: json.dumps(entries, allow_nan=False)
+  except (TypeError, ValueError) as error: raise RecipeError(f"{where}: entries must be valid JSON") from error
+  if kind == "menu.add":
+    require("file" not in edit, f"{where}: menu.add uses the Omarchy menu file")
+    for key, entry in entries.items():
+      require(_match(r"[\w-]+(?:\.[\w-]+)*", key) and isinstance(entry, dict) and plain_text(entry.get("label")), f"{where}: {key} needs a menu label")
+      _check_keys(entry, {"icon", "label", "description", "title", "aliases", "iconFont", "important", "when", "checked", "disabled",
+                          "action", "target", "provider"}, f"{where} ({key})")
+      for option, value in entry.items():
+        valid = _all_list(value, plain_text) if option == "aliases" else isinstance(value, bool) if option == "important" else plain_text(value)
+        require(valid, f"{where} ({key}): invalid menu option {option}")
+  else:
+    file = edit.get("file")
+    require(plain_text(file) and file.endswith((".json", ".jsonc")) and not Path(file).is_absolute()
+            and ".." not in Path(file).parts and str(Path(file)) == file, f"{where}: file must be a relative JSON or JSONC path")
 def _check_transform(where: str, raw: dict, seen: set) -> Transform:
   tid, ttype = raw.get("id"), raw.get("type")
   require(tid and ttype, f"{where}: needs id and type")
@@ -133,6 +156,12 @@ def _check_transform(where: str, raw: dict, seen: set) -> Transform:
     elif ttype == "window.rule": tiers.check_window_rule(raw["match"], raw["rules"])
     elif ttype in _TYPE_RULES: require(_TYPE_RULES[ttype][0](raw), f"{tag}: {_TYPE_RULES[ttype][1]}")
   except ValueError as error: raise RecipeError(f"{tag}: {error}") from error
+  if ttype in ("json.add", "menu.add"): _check_edit(raw, tag)
+  if "edits" in raw:
+    for label, edit in _iter_tables(raw["edits"], "edits", ("type", "entries"), {"type", "entries", "file", "before", "after", "for_source"}):
+      _check_edit(edit, f"{tag} {label}")
+      if "for_source" in edit:
+        require(edit["for_source"] in (raw.get("sources") or [raw["source"]]), f"{tag} {label}: for_source must name a diff from this change")
   locked, over_theme = raw.get("locked", False), raw.get("over_theme", False)
   for name, val, allowed in (("locked", locked, LOCKABLE), ("over_theme", over_theme, OVER_THEME)):
     require(isinstance(val, bool), f"{tag}: {name} must be true or false")
@@ -191,10 +220,12 @@ def _changes(recipe, data, meta, collection):
         continue
       item = _check_transform(where, raw, seen)
       item.origin = origin
-      target = None
-      if item.type == "lua.set": target = ("setting", item.get("path"))
-      if item.type.startswith("bind."): target = ("binding", lua.normalize_keys(item.get("keys")))
-      if target:
+      keys = []
+      if item.type == "lua.set": keys.append(("setting", item.get("path")))
+      if item.type.startswith("bind."): keys.append(("binding", lua.normalize_keys(item.get("keys"))))
+      edits = [raw] if item.type in ("json.add", "menu.add") else item.get("edits", [])
+      for edit in edits: keys.extend((jsonedit.target(edit), key) for key in edit["entries"])
+      for target in keys:
         previous = targets.setdefault(target, item)
         require(previous.origin == origin, f"{origin} ({item.id}) conflicts with {previous.origin} ({previous.id}) on {target[1]}. "
                 f"Exclude {Path(previous.origin).parent.name}:{previous.id} to replace it.")

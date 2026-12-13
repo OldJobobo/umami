@@ -157,7 +157,7 @@ def evidence(recipe, item, root):
     path = root / check["file"]
     if path.is_file() and check["contains"] in path.read_text(errors="replace"):
       return {"kind": "literal", **check}
-  if item.type == "diff" and item.get("strip", 1) == 1:
+  if item.type == "diff" and not item.get("edits") and item.get("strip", 1) == 1:
     for name, patch in sources(recipe, item):
       if reverse_check(patch, root): return {"kind": "reverse_patch", "source": name}
   if item.type == "patch" and (text := item.get("replace_with")) and text.strip():
@@ -203,7 +203,7 @@ def explain(recipe, report, index, dirs, tid=None):
     if row["status"] == "stale":
       try:
         if proof := evidence(recipe, item, index.root): detail["evidence"] = proof
-        elif item.type == "diff":
+        elif item.type == "diff" and not item.get("edits"):
           if others is None:
             others = []
             for path in recipes(dirs).values():

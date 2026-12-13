@@ -1869,6 +1869,26 @@ class SystemLifecycleTest(unittest.TestCase):
         self.assertEqual(self.system.repair(), 2)
       self.system.apply_system.assert_called_once()
 
+  def test_interrupted_cleanup_can_finish_once_the_published_inputs_are_verified(self):
+    incoming = self.prepare_old()
+    with self.sandbox_switch():
+      with mock.patch.object(self.system.Publication, "discard", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+        self.system.flavor(incoming)
+      import shutil
+      shutil.rmtree(self.state / "tree.old")
+      self.assertEqual(self.system._recovery_plan()["action"], "finish")
+      path = self.system.TREE / "version"
+      original = path.read_bytes()
+      path.write_text("independent change")
+      self.assertEqual(self.system.repair(), 2)
+      self.assertTrue((self.state / "recovery.json").is_file())
+      path.write_bytes(original)
+      self.assertEqual(self.system.repair(), 0)
+      self.assertFalse((self.state / "recovery.json").exists())
+      self.assertEqual(self.system._recovery_plan()["action"], "resume")
+      self.assertEqual(self.system.repair(), 0)
+      self.assertEqual(self.attempts()["status"], "ok")
+
   def test_interrupted_swap_can_be_rolled_back_without_reapplying_the_recipe(self):
     incoming = self.prepare_old()
     with self.sandbox_switch(), mock.patch.object(self.system, "enable", side_effect=OSError("lost power")), \

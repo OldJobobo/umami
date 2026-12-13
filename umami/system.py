@@ -739,7 +739,7 @@ def _recovery_plan():
     if not last: return manual("The publication record has no matching operation.")
     pub = _publication(last["action"])
     if not os.access(pub.path, os.R_OK): return manual("Checking saved boot files needs root access.", "sudo umami repair --dry-run")
-    pub.inspect(op)
+    pub.inspect(op, finishing=bool(last.get("published")))
     if last.get("published"): return plan("finish", ["Discard verified staging backups"], next_cmd="sudo umami repair")
     return plan("rollback", ["Restore the previous recipe, tree, report and boot selection"], next_cmd="sudo umami repair")
   if "packages" in data["recovery"]:
@@ -787,7 +787,10 @@ def _run_repair(plan):
     _undo_publication(op, _publication(op.data["action"]))
     op.fail("The interrupted publication was rolled back. Review the recipe before switching again.")
   elif plan["action"] == "finish":
-    _publication(op.data["action"]).discard()
+    publication = _publication(op.data["action"])
+    publication.inspect(op, finishing=True)
+    op.save()
+    publication.discard()
     if op.data["action"] == "recompose": op.finish()
   elif plan["action"] == "resume":
     try: _activate_host(op, load(RECIPE, collection=False))

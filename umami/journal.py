@@ -98,18 +98,21 @@ class Publication:
     ui.write_json(self.path, {"id": operation.id, "folders": dirs, "files": files, **fields}, private=True)
     return dirs["tree"][1][1]
 
-  def inspect(self, operation):
+  def inspect(self, operation, *, finishing=False):
     data = ui.read_ledger(self.path, {})
     if not data or data.get("id") != operation.id or set(data["folders"]) != set(self.folders) or set(data["files"]) != set(self.files):
       raise UmamiError("The activation and its recovery record do not match. Review the saved state before retrying.")
     for key, path in self.files.items():
-      if _file(path) not in data["files"][key]: raise UmamiError(f"{path} changed independently. Left it alone.")
+      allowed = data["files"][key][1:] if finishing else data["files"][key]
+      if _file(path) not in allowed: raise UmamiError(f"{path} changed independently. Left it alone.")
     for key, target in self.folders.items():
       before, after = data["folders"][key]
       found = [_identity(p) for p in (target, sibling(target, "new"), sibling(target, "old"))]
       if found[0] not in (before, after, None) or any(v not in (before, after, None) for v in found[1:]):
         raise UmamiError(f"{target} or its backup changed independently. Left it alone.")
-      if before and before not in found: raise UmamiError(f"Cannot find the previous {key} for {target}. Keep the staged files for recovery.")
+      if finishing:
+        if found[0] != after: raise UmamiError(f"Cannot verify the published {key}. Keep the staged files for recovery.")
+      elif before and before not in found: raise UmamiError(f"Cannot find the previous {key} for {target}. Keep the staged files for recovery.")
     return data
 
   def rollback(self, operation):

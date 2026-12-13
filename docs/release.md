@@ -93,6 +93,6 @@ umami status --json
 ```
 
 7. The hook must exit successfully while the last attempt records a failure. Verify the earlier report and current tree survive, and stock is selected for the next boot. Restore the recipe with `sudo cp /root/umami-working.toml /etc/umami/recipe.toml`. Run `sudo umami flavor ~/suite/second` to reselect the verified flavor.
-8. Run `sudo umami remove`, reboot and run `sudo umami remove` again if the old tree is still present. Check the stock paths, absence of flavor-owned settings and boot files, `sudo umami repair --dry-run`, and `umami user-sync --remove --dry-run --json`. Verify the previous package can be reinstalled. Shut down and discard only the disposable overlay.
+8. Run `sudo umami remove`, reboot and run `sudo umami remove` again if the old tree is still present. Check the stock paths, absence of flavor-owned settings and boot files, `sudo umami repair --dry-run`, and `umami user-sync --remove --dry-run --json`. Verify the previous package can be reinstalled. Upgrade to the candidate again, then run `sudo pacman -R umami`. Check that Python caches belonging to the candidate are gone and recovery records remain. Shut down and discard only the disposable overlay.
 
 The automated fault tests cover independent edits, interrupted publication and cleanup, per-action undo, missing shell IPC, declined plugin deletion, package receipts, and preservation of user-owned files. Run them alongside the real desktop test.

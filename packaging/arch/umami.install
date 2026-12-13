@@ -3,6 +3,22 @@ post_install() {
   echo "Flavors: yours in ~/.config/umami/flavors, then /usr/share/umami/flavors"
 }
 
+# Root invocations can write untracked bytecode beside the installed sources.
+# Only remove cache entries corresponding to files on pacman's package list.
+_umami_clear_bytecode() {
+  local modules=$1 cache=$1/__pycache__ source stem file
+  [[ -d $cache && $(realpath -e -- "$cache") == "$cache" ]] || return 0
+  while IFS= read -r source; do
+    [[ ${source%/*} == "$modules" && $source == *.py ]] || continue
+    stem=${source##*/}
+    for file in "$cache/${stem%.py}.cpython-"*.pyc; do
+      [[ -f $file && ! -L $file && ${file##*/} =~ ^[[:alnum:]_]+\.cpython-[0-9]+t?(\.opt-[12])?\.pyc$ ]] || continue
+      rm -f -- "$file"
+    done
+  done
+  rmdir --ignore-fail-on-non-empty -- "$cache"
+}
+
 pre_remove() {
   systemctl disable --now umami-users.path 2>/dev/null || true
   # Point Omarchy back at stock before the compositor goes away.
@@ -10,6 +26,7 @@ pre_remove() {
     /usr/lib/umami/bin/umami disable
     echo "Reboot to finish returning to stock Omarchy."
   fi
+  pacman -Qql umami | _umami_clear_bytecode /usr/lib/umami/umami
 }
 
 post_remove() {

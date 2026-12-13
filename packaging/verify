@@ -17,6 +17,23 @@ read -r version revision < "$lib/BUILD"
 grep -qxF "pkgver = $version" "$work/.PKGINFO"
 grep -qxF 'pkgname = umami' "$work/.PKGINFO"
 cmp <(git -C "$root" show "$revision:LICENSE") "$work/usr/share/licenses/umami/LICENSE"
+cmp <(git -C "$root" show "$revision:packaging/arch/umami.install") "$work/.INSTALL"
+(
+  # shellcheck source=/dev/null
+  source "$work/.INSTALL"
+  modules="$work/fixture"
+  cache="$modules/__pycache__"
+  mkdir -p "$cache"
+  touch "$modules/cli.py" "$cache/cli.cpython-314.pyc" "$cache/cli.cpython-313.opt-1.pyc" "$cache/other.cpython-314.pyc"
+  ln -s "$modules/cli.py" "$cache/cli.cpython-312.pyc"
+  printf '%s\n' "$modules/cli.py" | _umami_clear_bytecode "$modules"
+  [[ ! -e $cache/cli.cpython-314.pyc && ! -e $cache/cli.cpython-313.opt-1.pyc ]]
+  [[ -L $cache/cli.cpython-312.pyc && -f $cache/other.cpython-314.pyc && -f $modules/cli.py ]]
+  mv "$cache" "$modules/saved"
+  ln -s "$modules/saved" "$cache"
+  printf '%s\n' "$modules/other.py" | _umami_clear_bytecode "$modules"
+  [[ -f $modules/saved/other.cpython-314.pyc ]]
+)
 git -C "$root" archive "$revision" tests umami examples bin system docs README.md | bsdtar -xf - -C "$work"
 cmp "$work/README.md" "$work/usr/share/doc/umami/README.md"
 diff -ru "$work/docs" "$work/usr/share/doc/umami/docs"

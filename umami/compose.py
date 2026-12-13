@@ -60,9 +60,16 @@ def copy_tree(source: Path, dest: Path):
   require(source.is_dir(), f"source directory not found: {source}")
   try: subprocess.run(["cp", "-rL", "--preserve=mode,timestamps", "--reflink=auto", f"{source}/.", str(dest)], check=True, capture_output=True, text=True)
   except subprocess.CalledProcessError as error: raise RecipeError(f"cannot copy {source}: {(error.stderr or error.stdout or str(error)).strip()}") from error
+def scan_manifests(root) -> dict:
+  found = {}
+  for path in sorted((root / "shell/plugins").rglob("*.json")):
+    if (path.name == "manifest.json" or path.name.endswith(".manifest.json")) and isinstance(data := ui.read_json(path), dict) and data.get("id"):
+      found.setdefault(data["id"], path)
+  return found
 class Composer:
   LIVE_TREE, BUILTIN_PATCHES = LIVE_TREE, BUILTIN_PATCHES
-  def __init__(self, recipe: Recipe, source: Path, dest: Path):
+  def __init__(self, recipe: Recipe, source: Path, dest: Path, selection=None):
+    self.selection = selection
     self.recipe, self.source, self.dest = recipe, Path(source).resolve(), Path(dest).resolve()
     self.results, self.unbound_keys, self.added_keys, self._hypr = [], set(), {}, None
     self._lua = {"default": ([], []), "locked": ([], []), "over_theme": ([], [])}
@@ -131,7 +138,7 @@ class Composer:
             + '\n  local handle = io.open(file, "r")\n  if handle then\n    handle:close()\n    pcall(dofile, file)\n  end\nend')
     self.add_lua(transform, f"{transform.get('plugin')}'s {transform.get('file')}, if installed", code, result)
   def _hypr_index(self):
-    if self._hypr is None: self._hypr = lua.scan_hypr(self.dest / "default/hypr")
+    if self._hypr is None: self._hypr = self.selection.hypr_index(self.dest) if self.selection else lua.scan_hypr(self.dest / "default/hypr")
     return self._hypr
   def t_lua_set(self, transform, result):
     try: chunk = f"hl.config({lua.literal(lua.nested(transform.get('path'), transform.get('value')))})"
@@ -203,11 +210,7 @@ class Composer:
     target.chmod(0o755)
     result.changed.append(self.rel(target))
   def plugin_manifests(self) -> dict:
-    found = {}
-    for path in sorted((self.dest / "shell/plugins").rglob("*.json")):
-      if (path.name == "manifest.json" or path.name.endswith(".manifest.json")) and isinstance(data := ui.read_json(path), dict) and data.get("id"):
-        found.setdefault(data["id"], path)
-    return found
+    return self.selection.manifests(self.dest) if self.selection else scan_manifests(self.dest)
   def _text_contains(self, path: Path, needle: str) -> bool:
     try: return needle in path.read_text(errors="strict")
     except (UnicodeDecodeError, OSError): return False
@@ -309,7 +312,7 @@ class Composer:
       entry.write_text(text + '\n-- umami\nrequire("default.hypr.flavor")\n')
       if default_owners: default_owners[0].warnings.append("flavor.lua is loaded at the end of omarchy.lua (anchor not found)")
   def check_bar_removals(self):
-    if self.recipe.code: return
+    if self.recipe.code or not any(t.get("bar", {}).get("remove") for t in (self.recipe.defaults, self.recipe.locked)): return
     manifests = self.plugin_manifests()
     for table, name in ((self.recipe.defaults, "defaults"), (self.recipe.locked, "locked")):
       for wid in (w for w in (table.get("bar") or {}).get("remove", []) if w in manifests):
@@ -330,7 +333,8 @@ class Composer:
     require(self.source.is_dir(), f"source directory not found: {self.source}")
     require(not (self.dest.exists() and any(self.dest.iterdir())), f"destination is not empty: {self.dest}")
     self.dest.mkdir(parents=True, exist_ok=True)
-    copy_tree(self.source, self.dest)
+    if self.selection: self.selection.stage(self.source, self.dest)
+    else: copy_tree(self.source, self.dest)
     for transform in self.recipe.transforms:
       result = Result(transform.id, transform.type, transform.required, locked=transform.locked, over_theme=transform.over_theme, what=describe(transform))
       try: getattr(self, "t_" + transform.type.replace(".", "_"))(transform, result)

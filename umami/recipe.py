@@ -46,7 +46,7 @@ class Recipe:
   code_transforms: list = field(default_factory=list)
   @property
   def root(self) -> Path: return self.path.parent
-  def resolve_source(self, source: str) -> Path:
+  def resolve_source(self, source: str, transform=None) -> Path:
     resolved = (self.root / source).resolve()
     require(resolved.is_relative_to(self.root.resolve()), f"source escapes the recipe directory: {source}")
     return resolved

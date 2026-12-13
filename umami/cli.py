@@ -1,7 +1,8 @@
-import argparse, difflib, filecmp, json, os, subprocess, sys, tempfile
+import argparse, json, shlex, subprocess, sys, tempfile
 from pathlib import Path
 from . import build, system, ui, user
-from .compose import REPORT_DIR, Composer
+from .compose import Composer
+from .preview import SourceIndex, changed_files as changed_files, files as files, plan_tree, unified as unified
 from .recipe import UmamiError, load
 
 DEFAULT_SOURCE, JSON_HELP = "/usr/share/omarchy", "print the full report as JSON, for scripts and agents"
@@ -19,59 +20,49 @@ def print_report(report: dict, changes: dict | None = None, recipe_dir: str = ""
   lines += ui.extras(report, system.locked_items(report))
   if changes is not None:
     counts = [f"{len(changes[key])} {key}" for key in ("added", "removed", "changed") if changes[key]]
-    lines += ["", f"{ui.style('Files vs stock:', 'bold')} {', '.join(counts) or 'none'}  {ui.style('(--files to list, --diff to inspect)', 'dim')}"]
+    lines += ["", f"{ui.style('Files vs ' + report.get('against', 'stock') + ':', 'bold')} {', '.join(counts) or 'none'}  {ui.style('(--files to list, --diff to inspect)', 'dim')}"]
   if builtin := ui.builtin_lines(report): lines += ["", *builtin]
   steps = ui.next_steps(report, recipe_dir or report["flavor"])
   lines += ["", ui.verdict_line(report), *ui.next_step_lines(steps, recipe_dir)]
   for line in lines: ui.say(line)
-def files(root: Path) -> set:
-  result = set()
-  for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-    if Path(dirpath) == root and REPORT_DIR in dirnames: dirnames.remove(REPORT_DIR)
-    result.update(str((Path(dirpath) / name).relative_to(root)) for name in filenames)
-  return result
-def changed_files(source: Path, dest: Path) -> dict:
-  before, after = files(source), files(dest)
-  return {"added": sorted(after - before), "removed": sorted(before - after),
-          "changed": [path for path in sorted(before & after) if not filecmp.cmp(source / path, dest / path, shallow=False)]}
 def file_list(changes: dict) -> str:
   roles = {"added": "green", "removed": "red", "changed": "yellow"}
-  rows = [f"  {ui.style(f'{kind:<8}', roles[kind])} {path}" for kind in ("added", "removed", "changed") for path in changes[kind]]
+  rows = []
+  for kind in ("added", "removed", "changed"):
+    for path in changes[kind]:
+      mode = changes.get("modes", {}).get(path)
+      suffix = f"  (mode {mode['before']} -> {mode['after']})" if mode else ""
+      rows.append(f"  {ui.style(f'{kind:<8}', roles[kind])} {path}{suffix}")
   return (ui.style("Files:", "bold") + "\n" + "\n".join(rows) + "\n") if rows else ""
-def unified(source: Path, dest: Path, changes: dict) -> str:
-  added, parts = set(changes["added"]), []
-  for path in changes["added"] + changes["changed"]:
-    old_bytes, new_bytes = (b"" if path in added else (source / path).read_bytes()), (dest / path).read_bytes()
-    if b"\0" in old_bytes or b"\0" in new_bytes:
-      parts.append(f"Binary files stock/{path} and flavor/{path} differ\n")
-    else:
-      parts.extend(difflib.unified_diff(old_bytes.decode("utf-8", errors="replace").splitlines(keepends=True),
-                                        new_bytes.decode("utf-8", errors="replace").splitlines(keepends=True), f"stock/{path}", f"flavor/{path}"))
-  return "".join(parts) + "".join(f"--- stock/{path}\n+++ /dev/null (removed)\n" for path in changes["removed"])
 def recipe_hint(path: str) -> str:
   folder = Path(path).resolve().parent
-  return folder.name if folder.parent in [entry.resolve() for entry in (system.own_flavors(), system.EXAMPLES) if entry] else str(folder)
+  return shlex.quote(folder.name if folder.parent in [entry.resolve() for entry in system.flavor_dirs()] else str(folder))
+def recipe_path(value):
+  path = Path(value)
+  return path.resolve() if path.suffix == ".toml" and path.is_file() else system.find_flavor(value) / "recipe.toml"
 def cmd_plan(args) -> int:
-  recipe, source = load(args.recipe), Path(args.source).resolve()
+  recipe, source = load(recipe_path(args.recipe)), Path(args.source).resolve()
+  index = SourceIndex(source)
+  against = system.TREE if args.against == "active" else None
+  if against and not (system.REPORT.is_file() and against.is_dir()): raise UmamiError("There is no active flavor to compare.")
   with tempfile.TemporaryDirectory(prefix="umami-plan-") as scratch:
     dest = Path(scratch) / "tree"
-    report = Composer(recipe, source, dest).run()
+    report = plan_tree(recipe, index, dest, full=bool(args.full or args.keep), against=against, diff=args.diff)
     note_package(report, args.source)
-    changes = changed_files(source, dest)
-    if args.json:
-      report["files"] = changes
-      if args.diff: report["diff"] = unified(source, dest, changes)
-      print(json.dumps(report, indent=2))
-    else:
-      print_report(report, changes, recipe_hint(args.recipe), args.verbose)
-      if args.files or args.diff: print("\n" + file_list(changes), end="")
-      if args.diff: print(unified(source, dest, changes), end="")
+    report["against"] = args.against
     if args.keep:
-      subprocess.run(["cp", "-a", "--reflink=auto", str(dest), str(Path(args.keep))], check=True)
-      if not args.json: ui.say(f"Composed tree kept at {Path(args.keep)}")
+      target = Path(args.keep)
+      if target.exists() or target.is_symlink(): raise UmamiError(f"{target} already exists. Choose a new directory for --keep.")
+      subprocess.run(["cp", "-a", "--reflink=auto", "--", str(dest), str(target)], check=True)
+    if args.json: print(json.dumps(report, indent=2))
+    else:
+      print_report(report, report["files"], recipe_hint(str(recipe.path)), args.verbose)
+      if args.files or args.diff: print("\n" + file_list(report["files"]), end="")
+      if args.diff: print(report["diff"], end="")
+      if args.keep: ui.say(f"Composed tree kept at {args.keep}")
   return 2 if report["status"] == "failed" else 0
 def cmd_compose(args) -> int:
-  report = Composer(load(args.recipe), Path(args.source), Path(args.out)).run()
+  report = Composer(load(recipe_path(args.recipe)), Path(args.source), Path(args.out)).run()
   note_package(report, args.source)
   if args.json: print(json.dumps(report, indent=2))
   else:
@@ -98,7 +89,7 @@ def main(argv=None) -> int:
   parser.add_argument("--version", action="store_true", help="show the version and build revision")
   sub = parser.add_subparsers(dest="command", metavar="<command>", required=True)
   flag = lambda *names, **kw: (names, {"action": "store_true", **kw})
-  common = ((("recipe",), {"help": "path to a flavor's recipe.toml"}),
+  common = ((("recipe",), {"help": "flavor name, directory or recipe.toml path"}),
             (("--source",), {"default": DEFAULT_SOURCE, "help": f"Omarchy tree to compose onto (default {DEFAULT_SOURCE})"}),
             flag("--json", help=JSON_HELP), flag("-v", "--verbose", help="show transform types and informational notes"))
   commands = [
@@ -107,8 +98,9 @@ def main(argv=None) -> int:
       ("repair", "inspect or resume interrupted machine changes", lambda args: system.repair(dry_run=args.dry_run, as_json=args.json),
        (flag("--dry-run", help="show pending steps without changing anything"), flag("--json", help=JSON_HELP))),
       ("plan", "preview a recipe in a scratch directory without changing the system", cmd_plan,
-       (*common, flag("--files", help="list files that differ from stock"),
-        flag("--diff", help="show full unified diff against stock"), (("--keep",), {"metavar": "DIR", "help": "keep a copy of the composed tree"}))),
+       (*common, flag("--full", help="stage the entire stock tree for comparison"), flag("--files", help="list files that differ from stock"),
+        (("--against",), {"choices": ("stock", "active"), "default": "stock", "help": "compare files against stock or the active flavor"}),
+        flag("--diff", help="show the unified file diff"), (("--keep",), {"metavar": "DIR", "help": "keep a copy of the composed tree"}))),
       ("flavor", "[root] install, compose, and enable a flavor", lambda args: system.flavor(args.flavor, assume_yes=args.yes),
        ((("flavor",), {"help": "flavor name or directory containing recipe.toml"}),
         flag("--yes", help="remove dropped stock apps without asking"))),

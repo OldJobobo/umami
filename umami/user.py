@@ -426,7 +426,7 @@ def setup_plugins(recipe, state: dict, dry_run: bool) -> list:
   lines = []
   for plugin in recipe.plugins:
     pid, known = plugin["id"], state.get(plugin["id"])
-    if not plugin.get("setup") or not known or known.get("declined"): continue
+    if not plugin.get("setup") or not known or known.get("declined") or known.get("kept"): continue
     if known.get("setup_done"):
       if not dry_run and plugin.get("teardown") != known.get("teardown"):
         if plugin.get("teardown"): known["teardown"] = plugin["teardown"]
@@ -447,6 +447,7 @@ def setup_plugins(recipe, state: dict, dry_run: bool) -> list:
       lines.append(f"  set up    {pid}")
   return lines
 def tidy(recipe, state: dict, ids: list, dry_run: bool, interactive: bool, assume_yes: bool, ask=None) -> list:
+  ids = [pid for pid in ids if pid in state and not state[pid].get("kept")]
   if not ids: return []
   if dry_run or assume_yes or not interactive: return [f"  leftover  {_label(pid, state)}: from an earlier flavor (user-sync --review asks)" for pid in ids]
   lines = []
@@ -475,6 +476,7 @@ def tidy(recipe, state: dict, ids: list, dry_run: bool, interactive: bool, assum
 def sync_suite(recipe, suite, state, dry_run, interactive, shell_ready, shell_timeout):
   sid, key = suite["id"], f"suite:{suite['id']}"
   if (known := state.get(key)) and known.get("declined"): return f"  skipped   {sid}: you said no", None, shell_ready
+  if known and known.get("kept"): return f"  yours     {sid}: you chose to keep this suite", None, shell_ready
   out = run(["pacman", "-Q", "--", suite["package"]])
   if not (version := parts[1] if out.returncode == 0 and len(parts := out.stdout.split()) == 2 else ""):
     return f"  FAILED    {sid}: the {suite['package']} package is not installed (sudo umami flavor {recipe.name} installs it)", False, shell_ready
@@ -558,6 +560,7 @@ def sync(recipe_path=TREE_RECIPE, dry_run=False, shell_timeout=60.0, interactive
     present = target.exists() or target.is_symlink()
     if pid in deferred: continue
     if known and known.get("declined"): lines.append(f"  skipped   {pid}: you said no (omarchy plugin add it yourself if you change your mind)")
+    elif known and known.get("kept"): lines.append(f"  yours     {pid}: you chose to keep this plugin")
     elif known and not present: lines.append(f"  skipped   {pid}: you removed it")
     elif not known and present: lines.append(f"  yours     {pid}: already installed, left alone")
     elif known and known.get("commit") == plugin["commit"]: lines.append(f"  ok        {pid} @ {plugin['commit'][:12]}")

@@ -538,6 +538,23 @@ class UserLayerTest(unittest.TestCase):
     self.answering(False, path, interactive=True)
     self.assertTrue(self.installed.exists())
     self.assertEqual(self.answering(True, path, interactive=True), [])
+    personal = self.installed / "my-settings"
+    personal.write_text("keep me")
+    self.log.write_text("")
+    before = user.load_state()
+    self.assertEqual(user.sync(self.recipe(self.second, 'setup = "setup"'), shell_timeout=1), 0)
+    self.assertEqual(user.remove(assume_yes=True), 0)
+    self.assertEqual(personal.read_text(), "keep me")
+    self.assertEqual(git(self.installed, "rev-parse", "HEAD"), self.first)
+    self.assertEqual(user.load_state(), before)
+    self.assertEqual(self.log.read_text(), "")
+
+  def test_keep_blocks_even_a_matching_pin_with_a_new_setup_script(self):
+    path, _ = self.switch_to_a_flavor_without_the_dock()
+    self.answering(False, path, interactive=True)
+    with mock.patch.object(user, "_plugin_script") as script:
+      self.assertEqual(user.sync(self.recipe(self.first, 'setup = "setup"'), assume_yes=True), 0)
+      script.assert_not_called()
 
   def test_at_login_leftovers_open_the_review_and_nothing_is_removed(self):
     path, _ = self.switch_to_a_flavor_without_the_dock()
@@ -903,6 +920,17 @@ theme = "Solitude"
     self.assertEqual(asked, [["suite:shibumi"]])
     self.assertEqual(self.calls(), ["suite uninstall --yes timeout=30s"])
     self.assertNotIn("suite:shibumi", user.load_state())
+
+  def test_a_kept_suite_is_never_updated_or_uninstalled(self):
+    self.assertEqual(user.sync(self.recipe(), shell_timeout=1, assume_yes=True), 0)
+    with mock.patch.object(user, "ask_leftovers", return_value=False):
+      self.assertEqual(user.sync(self.recipe("zen", suite=False), interactive=True), 0)
+    self.version.write_text("0.2.5-1")
+    self.log.write_text("")
+    self.assertEqual(user.sync(self.recipe(), assume_yes=True), 0)
+    self.assertEqual(user.remove(assume_yes=True), 0)
+    self.assertEqual(self.calls(), [])
+    self.assertTrue(user.load_state()["suite:shibumi"]["kept"])
 
 
 class RestoreBarTest(unittest.TestCase):

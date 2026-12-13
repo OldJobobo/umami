@@ -661,6 +661,10 @@ def remove(assume_yes: bool = False) -> int:
     op.fail(error)
     raise
   return 0
+def _review_recipe(operation):
+  command = "explain" if operation.get("report") else "plan"
+  return f"umami {command} {shlex.quote(operation.get('source') or str(RECIPE))}"
+
 def status_data():
   from . import user
   configured, session = configured_path(), os.environ.get("OMARCHY_PATH", "").rstrip("/")
@@ -678,7 +682,7 @@ def status_data():
   base_changes = _base_changes(report)
   next_cmd = None
   if recovery or activation.get("status") in ("failed", "running"): next_cmd = "umami repair --dry-run"
-  elif op.get("status") == "failed" and op.get("report"): next_cmd = f"umami explain {shlex.quote(op.get('source') or str(RECIPE))}"
+  elif op.get("status") == "failed" and (op.get("report") or op.get("rolled_back")): next_cmd = _review_recipe(op)
   elif op.get("status") in ("running", "failed"): next_cmd = "umami repair --dry-run"
   elif base_changes: next_cmd = "umami repair --dry-run"
   elif receipt.get("refresh") == "failed": next_cmd = "umami refresh"
@@ -789,8 +793,9 @@ def _recovery_plan():
       return manual("Package changes require a new review. No saved confirmation will be reused.", f"sudo umami flavor {RECIPE.parent}")
     return plan("resume", [*steps, "Request a session refresh if a flavor is running"], next_cmd="sudo umami repair")
   if last.get("status") in ("failed", "running"):
-    if last.get("rolled_back"): return manual("The previous tree was restored. Check the proposed recipe before retrying.", data["next"] if last.get("report") else "umami status")
-    return manual(last.get("error") or "The operation stopped before publication.", f"umami plan {shlex.quote(last.get('source') or str(RECIPE))}")
+    reason = last.get("error") or "The operation stopped before publication."
+    if last.get("rolled_back"): reason = "The previous tree was restored. Check the proposed recipe before retrying."
+    return manual(reason, _review_recipe(last))
   if "system" in data["recovery"]: return manual("A machine action is pending. Review the active recipe.", "sudo umami system-sync")
   if data["base_changes"]:
     if not all(item["installed"] for item in data["base_changes"].values()):

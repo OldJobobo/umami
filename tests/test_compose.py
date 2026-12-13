@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -1693,6 +1694,8 @@ class SystemLifecycleTest(unittest.TestCase):
       self.system.install_packages.assert_not_called()
     self.assert_old()
     self.assertEqual(self.attempts()["report"]["blocking"], ["required"])
+    for result in (self.system.status_data(), self.system._recovery_plan()):
+      self.assertEqual(shlex.split(result["next"]), ["umami", "explain", incoming])
 
   def test_publication_failure_rolls_back_the_recipe_tree_and_report(self):
     incoming = self.prepare_old()
@@ -1882,7 +1885,7 @@ class SystemLifecycleTest(unittest.TestCase):
       self.assertEqual(self.attempts()["status"], "ok")
 
   def test_interrupted_swap_can_be_rolled_back_without_reapplying_the_recipe(self):
-    incoming = self.prepare_old()
+    incoming = str(Path(self.prepare_old()).rename(self.root / "proposed flavor"))
     with self.sandbox_switch(), mock.patch.object(self.system, "enable", side_effect=OSError("lost power")), \
          mock.patch.object(self.system, "_undo_publication", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
       self.system.flavor(incoming)
@@ -1894,6 +1897,10 @@ class SystemLifecycleTest(unittest.TestCase):
     self.assert_old()
     self.assertFalse((self.state / "recovery.json").exists())
     self.assertEqual(self.system._recovery_plan()["action"], "review")
+    # After restoration the next step should preview the failed source, not cycle
+    # between status and repair or inspect the restored recipe instead.
+    for result in (self.system.status_data(), self.system._recovery_plan()):
+      self.assertEqual(shlex.split(result["next"]), ["umami", "plan", incoming])
 
   def test_interrupted_upgrade_before_hook_reports_stale_tree_without_changing_it(self):
     incoming = self.prepare_old()

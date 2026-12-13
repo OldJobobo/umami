@@ -57,6 +57,14 @@ FAKES = {
 _module = {}
 
 
+def review_log(path):
+  # The terminal is launched asynchronously. Wait for the fake launcher to log its command.
+  deadline = time.monotonic() + 5
+  while "review " not in (log := path.read_text()) and time.monotonic() < deadline:
+    time.sleep(0.02)
+  return log
+
+
 def setUpModule():
   _module["home"] = tempfile.TemporaryDirectory()
   _module["env"] = dict(os.environ)
@@ -794,11 +802,7 @@ class UserLayerTest(unittest.TestCase):
     self.log.write_text("")
     self.assertEqual(self.answering(True, path), [])
     self.assertTrue(self.installed.exists())
-    for _ in range(100):
-      if "review" in self.log.read_text():
-        break
-      time.sleep(0.02)
-    self.assertIn("user-sync --review", self.log.read_text())
+    self.assertIn("user-sync --review", review_log(self.log))
 
   def test_a_plugin_the_new_flavor_also_has_is_not_a_leftover(self):
     self.sync(self.first)
@@ -810,11 +814,7 @@ class UserLayerTest(unittest.TestCase):
   def test_at_login_an_undecided_plugin_waits_for_the_users_ok(self):
     self.assertEqual(self.sync(self.first, assume_yes=False), 0)
     self.assertFalse(self.installed.exists())
-    for _ in range(100):
-      if "review" in self.log.read_text():
-        break
-      time.sleep(0.02)
-    self.assertIn("review /usr/lib/umami/bin/umami user-sync --review", self.log.read_text())
+    self.assertIn("review /usr/lib/umami/bin/umami user-sync --review", review_log(self.log))
     self.assertNotIn("enable", self.log.read_text())
 
   def test_saying_no_keeps_the_plugin_away(self):
@@ -1108,8 +1108,16 @@ theme = "Solitude"
 
   def test_nothing_runs_before_the_user_says_yes(self):
     self.assertEqual(user.sync(self.recipe(), shell_timeout=1), 0)
+    self.assertIn("review /usr/lib/umami/bin/umami user-sync --review", review_log(self.log))
     self.assertEqual(self.calls(), [])
-    self.assertIn("review /usr/lib/umami/bin/umami user-sync --review", self.log.read_text())
+
+  def test_review_keeps_a_manual_command_when_the_terminal_cannot_launch(self):
+    with mock.patch.object(subprocess, "Popen") as launch:
+      launch.return_value.wait.return_value = 1
+      self.assertIn("user-sync --review", user._review("pending"))
+      launch.side_effect = OSError("terminal unavailable")
+      self.assertIn("user-sync --remove --review", user._review("pending", "--remove --review"))
+      self.assertEqual(launch.call_count, 2)
 
   def test_saying_no_keeps_it_away(self):
     original = user.ask

@@ -640,10 +640,13 @@ def sync_suite(recipe, suite, state, dry_run, interactive, shell_ready, shell_ti
   return f"  {'installed' if action == 'install' else 'updated':<9} {sid} ({suite['package']} {version})", True, shell_ready
 def open_review(flags: str = "--review") -> bool:
   if not shutil.which(launcher := "omarchy-launch-floating-terminal-with-presentation"): return False
-  proc = subprocess.Popen([launcher, f"{SELF} user-sync {flags}"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-  try: proc.wait(timeout=0.05)
-  except subprocess.TimeoutExpired: threading.Thread(target=proc.wait, daemon=True).start()
-  return True
+  try:
+    proc = subprocess.Popen([launcher, f"{SELF} user-sync {flags}"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    return proc.wait(timeout=0.05) == 0
+  except OSError: return False
+  except subprocess.TimeoutExpired:
+    threading.Thread(target=proc.wait, daemon=True).start()
+    return True
 def _review(msg: str, flags: str = "--review") -> str: return msg + ("" if open_review(flags) else f" (run {SELF} user-sync {flags})")
 def session_path(): return state_file().with_name("session.json")
 def _generation(): return ui.read_ledger(TREE_RECIPE.with_name("report.json"), {}).get("operation_id")

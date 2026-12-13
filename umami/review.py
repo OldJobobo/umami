@@ -16,10 +16,7 @@ def recipes(dirs):
 
 def inventory(source):
   if source != system.STOCK.resolve(): return None
-  try: query = ui.run(["pacman", "-Q"])
-  except OSError: return None
-  if query.returncode: return None
-  return dict(line.split(maxsplit=1) for line in query.stdout.splitlines() if " " in line)
+  return system.installed_versions()
 
 def package_plan(report, installed):
   adds, drops = report["packages"], report["drops"]

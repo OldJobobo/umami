@@ -86,6 +86,8 @@ umami plan ./my-zen --source /usr/share/omarchy --diff
 
 If an update arrives during another machine change, the hook records a pending update and returns to pacman. After that change finishes, check `umami status`. Run `sudo umami recompose` if the pending update remains.
 
+An interrupted package update can stop before the hook runs. `umami status` compares installed Omarchy and settings versions with those recorded for the tree. A mismatch appears in `base_changes` in JSON. Finish the system update first, then run `umami repair --dry-run`. Recompose only if the mismatch remains.
+
 ### Recover an interrupted switch
 
 1. Run `umami status` in the affected desktop session. The active flavor and the last attempted switch can differ.

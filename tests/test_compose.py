@@ -662,7 +662,7 @@ class TreeSwapTest(unittest.TestCase):
                     mock.patch.object(system, "RECIPE", root / "recipe.toml"), mock.patch.object(system, "REPORT", root / "report.json"),
                     mock.patch.object(system, "notify_sessions"), mock.patch.object(system, "OMARCHY_CONF", root / "omarchy.conf"),
                     mock.patch.object(system, "SUDOERS", root / "sudoers"), mock.patch.object(system, "STOCK", root / "stock"),
-                    mock.patch.object(system, "require_root", lambda: None), mock.patch.object(system, "package_version", lambda: "")]
+                    mock.patch.object(system, "require_root", lambda: None), mock.patch.object(system, "installed_versions", return_value={})]
     for patch in self.patches:
       patch.start()
     self.root = root
@@ -1647,7 +1647,7 @@ class SystemLifecycleTest(unittest.TestCase):
         mock.patch.object(system, "SUDOERS", self.sudoers),
         mock.patch.object(system, "PROC", self.proc),
         mock.patch.object(system, "require_root", lambda: None),
-        mock.patch.object(system, "package_version", lambda: "omarchy 4.5.0-1"),
+        mock.patch.object(system, "installed_versions", return_value={"omarchy": "4.5.0-1", "omarchy-settings": "4.5.0-1"}),
     ]
     for patch in self.patches:
       patch.start()
@@ -1894,6 +1894,44 @@ class SystemLifecycleTest(unittest.TestCase):
     self.assert_old()
     self.assertFalse((self.state / "recovery.json").exists())
     self.assertEqual(self.system._recovery_plan()["action"], "review")
+
+  def test_interrupted_upgrade_before_hook_reports_stale_tree_without_changing_it(self):
+    incoming = self.prepare_old()
+    with self.sandbox_switch():
+      self.assertEqual(self.system.flavor(incoming), 0)
+      self.assertEqual(self.system.status_data()["base_changes"], {})
+      before = {p: p.read_bytes() for p in self.state.rglob("*") if p.is_file()}
+      self.system.installed_versions.return_value = {"omarchy": "4.6.1-1", "omarchy-settings": "4.6.1-1"}
+      out = io.StringIO()
+      with contextlib.redirect_stdout(out): self.system.status(as_json=True, summary=True)
+      data = json.loads(out.getvalue())
+      self.assertEqual(data["last_attempt"], "ok")
+      self.assertEqual(data["recovery"], ["base"])
+      self.assertEqual(data["base_changes"]["package"], {"composed": "omarchy 4.5.0-1", "installed": "omarchy 4.6.1-1"})
+      self.assertEqual(data["base_changes"]["settings"]["installed"], "omarchy-settings 4.6.1-1")
+      self.assertEqual(data["next"], "umami repair --dry-run")
+      out = io.StringIO()
+      with contextlib.redirect_stdout(out): self.system.status()
+      self.assertIn("Base mismatch", out.getvalue())
+      self.assertNotIn("Everything applied.", out.getvalue())
+      self.assertEqual(self.system._recovery_plan()["next"], "sudo umami recompose")
+      self.assertEqual(self.system.repair(dry_run=True), 2)
+      self.assertEqual(self.system.repair(), 2)
+      self.assertEqual(before, {p: p.read_bytes() for p in self.state.rglob("*") if p.is_file()})
+      self.assertEqual(self.system.recompose(hook=True), 0)
+      self.assertEqual(self.system.status_data()["base_changes"], {})
+
+  def test_settings_only_changes_unknown_versions_and_legacy_reports(self):
+    base = {"package": "omarchy-dev 1", "settings": "omarchy-settings-dev 1"}
+    self.system.installed_versions.return_value = {"omarchy-dev": "1", "omarchy-settings-dev": "2"}
+    self.assertEqual(self.system._base_changes(base), {
+        "settings": {"composed": "omarchy-settings-dev 1", "installed": "omarchy-settings-dev 2"}})
+    self.assertEqual(self.system._base_changes({"package": "omarchy-dev 1"}), {})
+    self.assertEqual(self.system._base_changes({}), {})
+    self.system.installed_versions.return_value = None
+    write(self.system.REPORT, json.dumps({**base, "flavor": "old", "status": "ok"}))
+    self.assertIsNone(self.system.status_data()["base_changes"]["settings"]["installed"])
+    self.assertEqual(self.system._recovery_plan()["next"], "pacman -Q omarchy omarchy-settings")
 
   def test_status_separates_activation_from_matching_session_confirmation_and_shows_locks(self):
     from umami import user

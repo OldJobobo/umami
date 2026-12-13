@@ -97,7 +97,21 @@ def locked_items(report: dict) -> list:
   t = report.get("locked") or {}
   return ([x["id"] for x in report["transforms"] if x.get("locked")] + ([f"theme {t['theme']}"] if t.get("theme") else [])
           + (["bar layout"] if t.get("bar") else []) + ui.setting_parts(t))
-def package_version() -> str: return next((out.stdout.strip() for name in ("omarchy-dev", "omarchy") if (out := _run(["pacman", "-Q", name])).returncode == 0), "")
+def installed_versions():
+  try: query = ui.run(["pacman", "-Q"])
+  except OSError: return None
+  if query.returncode: return None
+  return dict(line.split(maxsplit=1) for line in query.stdout.splitlines() if " " in line)
+def _base_packages():
+  versions = installed_versions() or {}
+  def label(name):
+    return next((f"{key} {versions[key]}" for key in (name + "-dev", name) if key in versions), "")
+  return {"package": label("omarchy"), "settings": label("omarchy-settings")}
+def _base_changes(report):
+  # A package update can stop after installing files but before our hook starts.
+  if not report or not (report.get("package") or report.get("settings")): return {}
+  return {key: {"composed": report[key], "installed": current or None}
+          for key, current in _base_packages().items() if report.get(key) and current != report[key]}
 def update_notice(report: dict) -> tuple:
   name, ver, count = report["flavor"], report.get("package") or "the new Omarchy", len(report["transforms"])
   off = [t for t in report["transforms"] if t["status"] != "applied"]
@@ -132,12 +146,9 @@ def _compose(recipe=None) -> tuple[dict, Path]:
       with contextlib.suppress(UmamiError, OSError): name = load(RECIPE, collection=False).name
     report = {"flavor": name or "?", "status": "failed", "error": f"{type(error).__name__}: {error}"[:500], "blocking": [],
               "transforms": [], "code": [], "builtin": [], "source": str(STOCK), "composed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
-  return {**report, "package": package_version()}, new
+  return {**report, **_base_packages()}, new
 def _base():
-  base = {"package": package_version(), "source_sha256": fingerprint(STOCK, follow=True) if STOCK.is_dir() else ""}
-  if STOCK == Path("/usr/share/omarchy"):
-    base["settings"] = _run(["pacman", "-Q", "omarchy-settings-dev", "omarchy-settings"]).stdout.strip()
-  return base
+  return {**_base_packages(), "source_sha256": fingerprint(STOCK, follow=True) if STOCK.is_dir() else ""}
 def _publication(action):
   folders, files = {"tree": TREE}, {"report": REPORT}
   if action == "flavor":
@@ -664,10 +675,12 @@ def status_data():
   if not receipt and generation and not machine_only: receipt = {"operation_id": generation, "status": "pending", "issues": []}
   recovery = [key for key, name in (("publication", "recovery.json"), ("system", "system-plan.json"), ("packages", "package-action.json"),
                                   ("update", "pending-update")) if (STATE / name).is_file()]
+  base_changes = _base_changes(report)
   next_cmd = None
   if recovery or activation.get("status") in ("failed", "running"): next_cmd = "umami repair --dry-run"
   elif op.get("status") == "failed" and op.get("report"): next_cmd = f"umami explain {shlex.quote(op.get('source') or str(RECIPE))}"
   elif op.get("status") in ("running", "failed"): next_cmd = "umami repair --dry-run"
+  elif base_changes: next_cmd = "umami repair --dry-run"
   elif receipt.get("refresh") == "failed": next_cmd = "umami refresh"
   elif receipt.get("status") == "failed":
     next_cmd = {"remove": "umami user-sync --remove", "refresh": "umami refresh"}.get(receipt.get("scope"), "umami user-sync")
@@ -677,18 +690,19 @@ def status_data():
   elif not report and session == str(TREE) and configured == str(STOCK): next_cmd = "Reboot to finish returning to stock Omarchy."
   elif receipt.get("status") == "pending" and report and op.get("action") == "recompose" and session == str(TREE): next_cmd = "umami refresh"
   elif report and (ui.problems(report) or ui.stale_builtins(report)): next_cmd = f"umami explain {shlex.quote(str(RECIPE))}"
+  if base_changes: recovery.append("base")
   packages = ui.read_ledger(STATE / "package-results.json", {})
   return {"schema": 1, "package_actions": packages.get("actions", []) if packages.get("operation_id") == op.get("id") else [], "next_boot": configured, "this_session": session or None, "report": report, "last_attempt": op or None,
           "scope": "machine" if machine_only else "machine_and_user",
           "activation": activation or None, "user": receipt or None, "locks": locked_items(report) if report else [],
-          "recovery": recovery, "build": build.identity(), "next": next_cmd}
+          "recovery": recovery, "base_changes": base_changes, "build": build.identity(), "next": next_cmd}
 
 def status(as_json: bool = False, summary: bool = False) -> int:
   data = status_data()
   report, op, active, receipt = data["report"], data["last_attempt"] or {}, data["activation"] or {}, data["user"] or {}
   if as_json:
     if summary:
-      data = {k: data[k] for k in ("schema", "scope", "this_session", "next_boot", "locks", "recovery", "next")} | {
+      data = {k: data[k] for k in ("schema", "scope", "this_session", "next_boot", "locks", "recovery", "base_changes", "next")} | {
           "active_build": (report or {}).get("build"), "active_id": (report or {}).get("operation_id"),
           "compatibility": (report or {}).get("compatibility"), "refresh": receipt.get("refresh"),
           "flavor": (report or {}).get("flavor"), "composition": (report or {}).get("status"), "operation_id": op.get("id"),
@@ -704,6 +718,9 @@ def status(as_json: bool = False, summary: bool = False) -> int:
   if report:
     rows.append(("Composed", f"{ui.when(report.get('composed_at'))} onto {ui.base(report)} ({ui.applied_count(report)} applied)"))
     if stamp := report.get("build"): rows.append(("Built by", f"Umami {stamp['version']} ({stamp['revision'][:12]})"))
+    for change in data["base_changes"].values():
+      installed = change["installed"] or "version unknown"
+      rows.append(("Base mismatch", f"tree uses {change['composed']} · installed {installed}"))
   if op: rows.append(("Last attempt", f"{op['action']} {op['flavor']} · {op['phase']} · {op['status']}"))
   if active:
     rows.append(("Machine", f"{active['action']} · {active['status']}"))
@@ -775,6 +792,10 @@ def _recovery_plan():
     if last.get("rolled_back"): return manual("The previous tree was restored. Check the proposed recipe before retrying.", data["next"] if last.get("report") else "umami status")
     return manual(last.get("error") or "The operation stopped before publication.", f"umami plan {shlex.quote(last.get('source') or str(RECIPE))}")
   if "system" in data["recovery"]: return manual("A machine action is pending. Review the active recipe.", "sudo umami system-sync")
+  if data["base_changes"]:
+    if not all(item["installed"] for item in data["base_changes"].values()):
+      return manual("Could not verify the installed Omarchy packages. Check pacman before recomposing.", "pacman -Q omarchy omarchy-settings")
+    return manual("The installed Omarchy packages changed since this tree was composed. Finish the system update before recomposing.", "sudo umami recompose")
   if (receipt := data["user"]) and receipt.get("status") == "running": return manual("User sync is running. Check its result in umami status.")
   if receipt and (receipt["status"] != "ok" or receipt.get("refresh") == "failed"):
     return manual("This user's session has not confirmed the switch.", data["next"] or "umami user-sync")

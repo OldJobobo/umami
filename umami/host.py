@@ -67,6 +67,25 @@ class Machine:
     self.observed[key] = value
     self.lines.append(f"  {'restored' if undo else 'set':<9} {label}")
 
+  def check_ssh(self):
+    h = self.host
+    if self.observe(("file", str(h.SSHD_KEYS_ONLY))) != KEYS:
+      raise UmamiError(f"{h.SSHD_KEYS_ONLY} changed independently. Review it before enabling SSH.")
+    effective = h._run(["sshd", "-T"])
+    if effective.returncode or not {"passwordauthentication no", "kbdinteractiveauthentication no"} <= set(effective.stdout.lower().splitlines()):
+      raise UmamiError("sshd would still accept passwords. Review its configuration before enabling it.")
+
+  def verify_started(self, step):
+    key, h = step["key"], self.host
+    if key == ["file", str(h.SSHD_KEYS_ONLY)] and step["value"]: self.check_ssh()
+    if key[0] != "service": return
+    unit, enabled = key[1], step["value"] == "enabled"
+    if step["undo"] and not enabled and unit != h.USERS_PATH_UNIT: return
+    if enabled and unit == "sshd.service" and not step["undo"]: self.check_ssh()
+    result = h.systemctl("is-active", "--quiet", "--", unit)
+    if (result.returncode == 0) != enabled or result.returncode not in (0, 3):
+      raise UmamiError(f"Could not confirm {unit} {'started' if enabled else 'stopped'}. Check systemctl status {unit} before retrying.")
+
   def perform(self, step):
     h, key, value, label = self.host, step["key"], step["value"], step["label"]
     kind, arg = key[:2]
@@ -82,13 +101,16 @@ class Machine:
         if path == h.SSHD_KEYS_ONLY: checked(h._run(["ssh-keygen", "-A"]), "preparing host keys")
         ui.write_atomic(path, value)
         if path == h.SSHD_KEYS_ONLY:
-          effective = h._run(["sshd", "-T"])
-          if effective.returncode or not {"passwordauthentication no", "kbdinteractiveauthentication no"} <= set(effective.stdout.lower().splitlines()):
+          try: self.check_ssh()
+          except UmamiError:
             if path.read_text() == value: path.unlink()
-            raise UmamiError("sshd would still accept passwords. Review its configuration before enabling it.")
+            raise
+          if h.systemctl("is-active", "--quiet", "sshd.service").returncode == 0:
+            checked(h.systemctl("reload", "sshd.service"), "reloading sshd")
       return
     if kind == "service":
       action = "enable" if value == "enabled" else "disable"
+      if arg == "sshd.service" and action == "enable" and not step["undo"]: self.check_ssh()
       now = not (step["undo"] and action == "disable" and arg != h.USERS_PATH_UNIT)
       result = h.systemctl(action, *(["--now"] if now else []), "--", arg)
     elif kind == "boot": result = h.systemctl("set-default", value)
@@ -248,7 +270,8 @@ class Machine:
       if h.load_system() not in (before, step["record"]): raise UmamiError("The machine undo record changed independently. Check umami status.")
       observed = self.observe(step["key"])
       if observed == step["value"] and plan.get("started") == i:
-        if step["key"] == ["file", str(h.SSHD_KEYS_ONLY)] and not step["value"]:
+        if not discard: self.verify_started(step)
+        if step["key"] == ["file", str(h.SSHD_KEYS_ONLY)] and not discard:
           if h.systemctl("is-active", "--quiet", "sshd.service").returncode == 0:
             checked(h.systemctl("reload", "sshd.service"), "reloading sshd")
         h.save_system(step["record"])
@@ -278,6 +301,7 @@ class Machine:
       step = steps[i]
       key = tuple(step["key"])
       observed = self.read(key)
+      if i == plan.get("started") and observed == step["value"]: self.verify_started(step)
       if not (observed == step["before"] or (i == plan.get("started") and observed == step["value"])):
         raise UmamiError(f"{step['label']} changed independently. Left it alone.")
       self.observed[key] = step["value"]

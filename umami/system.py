@@ -654,24 +654,29 @@ def status_data():
   if report: report.setdefault("transforms", [])
   op = Operation.read(STATE).data
   activation = ui.read_ledger(STATE / "activation.json", {})
-  receipt = ui.read_ledger(user.session_path(), {})
+  machine_only = os.geteuid() == 0
+  receipt = {} if machine_only else ui.read_ledger(user.session_path(), {})
   generation = (report or {}).get("operation_id") or (activation.get("id") if activation.get("action") == "remove" else None)
   if not generation or receipt.get("operation_id") != generation: receipt = {}
-  if not receipt and generation: receipt = {"operation_id": generation, "status": "pending", "issues": []}
+  if not receipt and generation and not machine_only: receipt = {"operation_id": generation, "status": "pending", "issues": []}
   recovery = [key for key, name in (("publication", "recovery.json"), ("system", "system-plan.json"), ("packages", "package-action.json"),
                                   ("update", "pending-update")) if (STATE / name).is_file()]
   next_cmd = None
   if recovery or activation.get("status") in ("failed", "running"): next_cmd = "umami repair --dry-run"
   elif op.get("status") == "failed" and op.get("report"): next_cmd = f"umami explain {shlex.quote(op.get('source') or str(RECIPE))}"
   elif op.get("status") in ("running", "failed"): next_cmd = "umami repair --dry-run"
+  elif receipt.get("refresh") == "failed": next_cmd = "umami refresh"
   elif receipt.get("status") == "failed":
     next_cmd = {"remove": "umami user-sync --remove", "refresh": "umami refresh"}.get(receipt.get("scope"), "umami user-sync")
   elif receipt.get("status") == "pending" and receipt.get("issues"):
     next_cmd = "umami user-sync --remove --review" if receipt.get("scope") == "remove" else "umami user-sync --review"
   elif report and configured == str(TREE) and session and session != configured: next_cmd = "Reboot to start the flavor."
+  elif not report and session == str(TREE) and configured == str(STOCK): next_cmd = "Reboot to finish returning to stock Omarchy."
+  elif receipt.get("status") == "pending" and report and op.get("action") == "recompose" and session == str(TREE): next_cmd = "umami refresh"
   elif report and (ui.problems(report) or ui.stale_builtins(report)): next_cmd = f"umami explain {shlex.quote(str(RECIPE))}"
   packages = ui.read_ledger(STATE / "package-results.json", {})
   return {"schema": 1, "package_actions": packages.get("actions", []) if packages.get("operation_id") == op.get("id") else [], "next_boot": configured, "this_session": session or None, "report": report, "last_attempt": op or None,
+          "scope": "machine" if machine_only else "machine_and_user",
           "activation": activation or None, "user": receipt or None, "locks": locked_items(report) if report else [],
           "recovery": recovery, "build": build.identity(), "next": next_cmd}
 
@@ -680,7 +685,9 @@ def status(as_json: bool = False, summary: bool = False) -> int:
   report, op, active, receipt = data["report"], data["last_attempt"] or {}, data["activation"] or {}, data["user"] or {}
   if as_json:
     if summary:
-      data = {k: data[k] for k in ("schema", "this_session", "next_boot", "locks", "recovery", "next")} | {
+      data = {k: data[k] for k in ("schema", "scope", "this_session", "next_boot", "locks", "recovery", "next")} | {
+          "active_build": (report or {}).get("build"), "active_id": (report or {}).get("operation_id"),
+          "compatibility": (report or {}).get("compatibility"), "refresh": receipt.get("refresh"),
           "flavor": (report or {}).get("flavor"), "composition": (report or {}).get("status"), "operation_id": op.get("id"),
           "last_attempt": op.get("status"), "phase": op.get("phase"), "activation": active.get("status"), "user": receipt.get("status")}
     print(json.dumps(data, indent=None if summary else 2, separators=(",", ":") if summary else None))
@@ -705,6 +712,8 @@ def status(as_json: bool = False, summary: bool = False) -> int:
     state = receipt["status"]
     if state == "pending" and not receipt.get("issues"): state = "awaiting confirmation from this session"
     rows.append(("User settings", state))
+  elif data["scope"] == "machine": rows.append(("User settings", "run umami status as your desktop user to check"))
+  elif report: rows.append(("User settings", "no confirmation recorded by this older build"))
   if data["locks"]: rows.append(("Locked", ", ".join(data["locks"])))
   if data["recovery"]: rows.append(("Unfinished", ", ".join(data["recovery"])))
   lines = ui.header_lines(report, rows) if report else ["No flavor installed.", *[f"{k}: {v}" for k, v in rows]]
@@ -713,7 +722,7 @@ def status(as_json: bool = False, summary: bool = False) -> int:
   if report:
     if off := ui.problems(report): lines += ["", ui.style("Needs attention:", "bold"), *ui.transform_lines(off)]
     if builtin := ui.builtin_lines(report): lines += ["", *builtin]
-    if not (op.get("error") or data["recovery"] or receipt.get("status") in ("failed", "pending", "running")):
+    if not (op.get("error") or data["recovery"] or receipt.get("refresh") == "failed" or receipt.get("status") in ("failed", "pending", "running")):
       lines += ["", ui.verdict_line(report, done=True)]
   if data["next"]: lines += ["", *ui.next_step_lines([data["next"]])]
   elif not report and not op: lines += ["Pick one with sudo umami flavor <name>."]
@@ -763,9 +772,10 @@ def _recovery_plan():
     if last.get("rolled_back"): return manual("The previous tree was restored. Check the proposed recipe before retrying.", data["next"] if last.get("report") else "umami status")
     return manual(last.get("error") or "The operation stopped before publication.", f"umami plan {shlex.quote(last.get('source') or str(RECIPE))}")
   if "system" in data["recovery"]: return manual("A machine action is pending. Review the active recipe.", "sudo umami system-sync")
-  if (receipt := data["user"]) and receipt["status"] != "ok":
+  if (receipt := data["user"]) and receipt.get("status") == "running": return manual("User sync is running. Check its result in umami status.")
+  if receipt and (receipt["status"] != "ok" or receipt.get("refresh") == "failed"):
     return manual("This user's session has not confirmed the switch.", data["next"] or "umami user-sync")
-  return plan("none", [], "No unfinished changes.")
+  return plan("none", [], "No unfinished machine changes. Check umami status as your desktop user." if data["scope"] == "machine" else "No unfinished changes.")
 
 def _run_repair(plan):
   op = Operation.read(STATE)

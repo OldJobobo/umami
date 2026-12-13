@@ -717,7 +717,7 @@ class SystemTest(unittest.TestCase):
             enable|disable) echo "${1}d" > "$state" ;;
             get-default) cat "$LOG.boot" 2>/dev/null || echo "${DEFAULT:-graphical.target}" ;;
             set-default) echo "$2" > "$LOG.boot" ;;
-            is-active) exit 1 ;;
+            is-active) grep -qs '^enabled$' "$state" || exit 3 ;;
           esac
         """,
         "sshd": 'printf "passwordauthentication ${SSHD_PASSWORDS:-no}\\nkbdinteractiveauthentication no\\n"',
@@ -841,6 +841,33 @@ class SystemTest(unittest.TestCase):
     self.system.apply_system(desired)
     self.assertEqual(self.calls(), ["enable --now -- one.service", "enable --now -- two.service"])
     self.assertEqual(sorted(self.system.load_system()["services"]), ["one.service", "two.service"])
+
+  def test_failed_service_start_cannot_be_confirmed_by_enablement_alone(self):
+    desired = {"services": {"enable": ["one.service"]}}
+    real = self.system.systemctl
+    def failed(*args):
+      if args[0] == "is-active": return subprocess.CompletedProcess(args, 3, "", "")
+      result = real(*args)
+      if args[0] == "enable": return subprocess.CompletedProcess(args, 1, "", "start failed")
+      return result
+    with mock.patch.object(self.system, "systemctl", failed):
+      with self.assertRaises(UmamiError): self.system.apply_system(desired)
+      with self.assertRaisesRegex(UmamiError, "confirm one.service started"): self.system.apply_system(desired)
+    self.assertTrue((self.system.STATE / "system-plan.json").is_file())
+    self.system.apply_system(desired)
+    self.assertEqual(self.calls(), ["enable --now -- one.service"])
+
+  def test_recovery_rechecks_ssh_after_interruption_during_file_verification(self):
+    desired = {"services": {"enable": ["sshd.service"]}}
+    with mock.patch("umami.host.Machine.check_ssh", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+      self.system.apply_system(desired)
+    self.assertTrue(self.keys_only.exists())
+    os.environ["SSHD_PASSWORDS"] = "yes"
+    with self.assertRaisesRegex(UmamiError, "passwords"): self.system.apply_system(desired)
+    self.assertFalse(self.calls())
+    os.environ["SSHD_PASSWORDS"] = "no"
+    self.system.apply_system(desired)
+    self.assertEqual(self.calls(), ["enable --now -- sshd.service"])
 
   def test_recovery_stops_when_the_pending_service_was_changed_independently(self):
     desired = {"services": {"enable": ["one.service"]}}

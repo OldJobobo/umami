@@ -647,12 +647,24 @@ def open_review(flags: str = "--review") -> bool:
 def _review(msg: str, flags: str = "--review") -> str: return msg + ("" if open_review(flags) else f" (run {SELF} user-sync {flags})")
 def session_path(): return state_file().with_name("session.json")
 def _generation(): return ui.read_ledger(TREE_RECIPE.with_name("report.json"), {}).get("operation_id")
+def _removal():
+  if INSTALLED_RECIPE.exists(): return None
+  active = ui.read_ledger(TREE.parent / "activation.json", {})
+  return active.get("id") if active.get("action") == "remove" and active.get("steps", {}).get("stock") == "ok" else None
 def _guard(operation):
-  if operation and operation != _generation(): raise UmamiError("The active flavor changed. Run umami status before refreshing.")
-def _record(operation, scope, status, issues=()):
+  if operation and (operation != _generation() or (TREE.parent / "removed").exists() or _removal()):
+    raise UmamiError("The active flavor changed. Run umami status before refreshing.")
+def _record(operation, scope, status, issues=(), refresh=None):
   if operation:
     if scope != "remove": _guard(operation)
-    ui.write_json(session_path(), {"operation_id": operation, "scope": scope, "status": status, "updated": now(), "issues": list(issues)}, private=True)
+    elif operation != _removal(): raise UmamiError("A newer flavor operation took over. Run umami status.")
+    session = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+    prior = ui.read_ledger(session_path(), {})
+    if scope == "refresh": refresh = status
+    elif scope == "sync" and prior.get("operation_id") == operation and (not session or session == prior.get("session")):
+      refresh = refresh or prior.get("refresh")
+    ui.write_json(session_path(), {"operation_id": operation, "scope": scope, "status": status, "session": session, "refresh": refresh,
+                                   "updated": now(), "issues": list(issues)}, private=True)
 def _outcome(lines, heading, scope, dry_run, operation, as_json):
   result = lines.report()
   if not dry_run: _record(operation, scope, **result)
@@ -665,11 +677,11 @@ def _outcome(lines, heading, scope, dry_run, operation, as_json):
   return int(bool(lines.failures))
 @one_at_a_time
 def remove(interactive=False, assume_yes=False, dry_run=False, shell_timeout=60.0, everything=False, operation=None, as_json=False) -> int:
-  current = None
-  if not everything and INSTALLED_RECIPE.is_file(): current = load(INSTALLED_RECIPE)
-  if not operation and not current:
-    last = ui.read_json(session_path(), {})
-    if last.get("scope") == "remove": operation = last.get("operation_id")
+  removal = _removal()
+  if operation and operation != removal: raise UmamiError("This removal is out of date. Run umami status.")
+  operation = operation or removal
+  if everything and INSTALLED_RECIPE.exists(): raise UmamiError("A flavor is still installed. Run umami status.")
+  current = load(INSTALLED_RECIPE, collection=False) if INSTALLED_RECIPE.is_file() else None
   lines, state = (Actions() if interactive else restore_defaults(shell_timeout, dry_run=dry_run, keep=current.name if current else None)), load_state()
   ids = _leftovers(current or NO_FLAVOR, state)
   if dry_run: lines += tidy(NO_FLAVOR, state, ids, dry_run=True, interactive=False, assume_yes=False)
@@ -680,7 +692,9 @@ def remove(interactive=False, assume_yes=False, dry_run=False, shell_timeout=60.
   return _outcome(lines, heading, "remove", dry_run, operation, as_json)
 def login() -> int:
   if INSTALLED_RECIPE.exists() or os.environ.get("OMARCHY_PATH", "").rstrip("/") == str(TREE): return 0
-  return remove() if undo_file().exists() or defaults_file().exists() or _leftovers(NO_FLAVOR, load_state()) else 0
+  if undo_file().exists() or defaults_file().exists() or _leftovers(NO_FLAVOR, load_state()): return remove()
+  if operation := _removal(): _record(operation, "remove", "ok")
+  return 0
 @one_at_a_time
 def refresh(operation=None) -> int:
   operation = operation or _generation()
@@ -696,6 +710,7 @@ def refresh(operation=None) -> int:
     if not wait_for_shell(30): return failed("The shell did not answer")
   except OSError as error: return failed(str(error))
   _guard(operation)
+  _record(operation, "sync", "running", refresh="ok")
   code = sync(operation=operation)
   if code: _notify("User settings incomplete", "Run umami user-sync to retry.")
   elif ui.read_json(session_path(), {}).get("status") == "ok": _notify(f"Flavor {load(TREE_RECIPE).name}", "The shell reloaded.")
@@ -706,7 +721,7 @@ def sync(recipe_path=None, dry_run=False, shell_timeout=60.0, interactive=False,
   if path == TREE_RECIPE: operation = operation or _generation()
   elif operation: raise UmamiError("Only the active recipe can confirm a switch.")
   _guard(operation)
-  recipe, state = load(path), load_state()
+  recipe, state = load(path, collection=path != TREE_RECIPE), load_state()
   _guard(operation)
   if not dry_run: _record(operation, "sync", "running")
   try: lines = _sync(recipe, state, dry_run, shell_timeout, interactive, assume_yes, operation, as_json)

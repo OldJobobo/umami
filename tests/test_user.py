@@ -67,9 +67,12 @@ def setUpModule():
   _module["patch"].start()
   _module["tree"] = mock.patch.object(user, "TREE_RECIPE", Path(_module["home"].name) / "no-tree.toml")
   _module["tree"].start()
+  _module["state"] = mock.patch.object(user, "TREE", Path(_module["home"].name) / "tree")
+  _module["state"].start()
 
 
 def tearDownModule():
+  _module["state"].stop()
   _module["tree"].stop()
   _module["patch"].stop()
   os.environ.clear()
@@ -344,6 +347,32 @@ class UserLayerTest(unittest.TestCase):
         user.refresh(operation="a")
       run.assert_not_called()
       self.assertEqual(json.loads(user.session_path().read_text()), receipt)
+
+  def test_refresh_failure_survives_an_unrelated_successful_user_sync(self):
+    recipe = self.settings_recipe("")
+    recipe.with_name("report.json").write_text('{"operation_id":"same"}')
+    with mock.patch.object(user, "TREE_RECIPE", recipe), mock.patch.object(user, "_notify"):
+      with mock.patch.object(user, "run", return_value=subprocess.CompletedProcess([], 1, "", "busy")):
+        self.assertEqual(user.refresh(), 1)
+      self.assertEqual(user.sync(), 0)
+      self.assertEqual(json.loads(user.session_path().read_text())["refresh"], "failed")
+      with mock.patch.object(user, "run", return_value=subprocess.CompletedProcess([], 0, "", "")), mock.patch.object(user, "wait_for_shell", return_value=True):
+        self.assertEqual(user.refresh(), 0)
+      self.assertEqual(json.loads(user.session_path().read_text())["refresh"], "ok")
+
+  def test_removal_stops_a_late_refresh_and_is_confirmed_on_stock_login(self):
+    recipe = self.settings_recipe("")
+    recipe.with_name("report.json").write_text('{"operation_id":"before"}')
+    machine = recipe.parent / "machine"
+    machine.mkdir()
+    (machine / "activation.json").write_text('{"id":"after","action":"remove","steps":{"stock":"ok"}}')
+    with mock.patch.object(user, "TREE_RECIPE", recipe), mock.patch.object(user, "TREE", machine / "tree"), \
+         mock.patch.dict(os.environ, {"OMARCHY_PATH": "/usr/share/omarchy"}):
+      with self.assertRaisesRegex(user.UmamiError, "changed"): user.refresh(operation="before")
+      self.assertEqual(user.login(), 0)
+      receipt = json.loads(user.session_path().read_text())
+      self.assertEqual((receipt["operation_id"], receipt["status"]), ("after", "ok"))
+      with self.assertRaisesRegex(user.UmamiError, "out of date"): user.remove(everything=True, operation="before")
 
   def test_json_failure_comes_from_setup_outcome_and_a_preview_never_confirms_it(self):
     recipe = self.recipe(self.first, 'setup = "missing"')

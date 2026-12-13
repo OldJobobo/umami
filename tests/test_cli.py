@@ -158,6 +158,19 @@ class OutputTest(Fixture):
     self.assertIn("<command>", text)
     self.assertIn("--json", text)
 
+  def test_root_repair_never_looks_for_root_desktop_confirmation(self):
+    state = Path(self.tmp.name)
+    (state / "report.json").write_text(json.dumps(report("applied", operation_id="switch")))
+    with mock.patch.object(system, "STATE", state), mock.patch.object(system, "REPORT", state / "report.json"), \
+         mock.patch.object(system, "configured_path", return_value=str(system.TREE)), mock.patch("os.geteuid", return_value=0), \
+         mock.patch("umami.user.session_path", side_effect=AssertionError("read root session")):
+      code, out = self.run_cli("repair", "--dry-run", "--json")
+      self.assertEqual(code, 0)
+      self.assertEqual(json.loads(out)["action"], "none")
+      summary = json.loads(self.run_cli("status", "--json", "--summary")[1])
+      self.assertIsNone(summary["user"])
+      self.assertEqual(summary["scope"], "machine")
+
   def test_status_text_uses_aligned_sections_without_ansi_when_piped(self):
     state = Path(self.tmp.name) / "state"
     state.mkdir()

@@ -1,23 +1,36 @@
 import argparse, json, shlex, subprocess, sys, tempfile
 from pathlib import Path
-from . import build, system, ui, user
+from . import build, review, system, ui, user
 from .compose import Composer
 from .preview import SourceIndex, changed_files as changed_files, files as files, plan_tree, unified as unified
 from .recipe import UmamiError, load
 
 DEFAULT_SOURCE, JSON_HELP = "/usr/share/omarchy", "print the full report as JSON, for scripts and agents"
-def note_package(report: dict, source: str):
-  if Path(source).resolve() == Path(DEFAULT_SOURCE).resolve():
-    report["package"] = report.get("package") or system.package_version()
+class Version(argparse.Action):
+  def __call__(self, parser, namespace, values, option_string=None):
+    stamp = build.identity()
+    print(f"umami {stamp['version']} ({stamp['revision'][:12]})")
+    parser.exit()
+
 def print_report(report: dict, changes: dict | None = None, recipe_dir: str = "", verbose: bool = False):
   lines = ui.header_lines(report, [("Base", ui.base(report))])
   if report["transforms"]:
-    total, ok = len(report["transforms"]), sum(1 for item in report["transforms"] if item["status"] == "applied")
+    total, ok = len(report["transforms"]), sum(1 for item in report["transforms"] if item["status"] in ("applied", "drift"))
     lines += ["", ui.style(f"Changes ({ok}/{total} {'apply' if total != 1 else 'applies'}):", "bold"),
               *ui.transform_lines(report["transforms"], verbose=verbose)]
     if (notes := ui.hidden_notes(report["transforms"])) and not verbose:
       lines.append(ui.style(f"  ({ui.plural(notes, 'note')} hidden; pass -v to show)", "dim"))
   lines += ui.extras(report, system.locked_items(report))
+  if report.get("runtime"):
+    lines += ["", "Verify in Hyprland after login  " + ", ".join(report["runtime"])]
+  if active := report.get("active_changes"):
+    rows = []
+    for key, value in active.items():
+      if key == "flavor": continue
+      if set(value) == {"added", "removed"}: parts = [f"+{name}" for name in value["added"]] + [f"-{name}" for name in value["removed"]]
+      else: parts = sorted(value)
+      rows.append((key, ", ".join(parts)))
+    lines += ui.kv_lines(f"Recipe changes from {active['flavor']}", rows or [("declarations", "no changes to listed keys or IDs")])
   if changes is not None:
     counts = [f"{len(changes[key])} {key}" for key in ("added", "removed", "changed") if changes[key]]
     lines += ["", f"{ui.style('Files vs ' + report.get('against', 'stock') + ':', 'bold')} {', '.join(counts) or 'none'}  {ui.style('(--files to list, --diff to inspect)', 'dim')}"]
@@ -37,9 +50,89 @@ def file_list(changes: dict) -> str:
 def recipe_hint(path: str) -> str:
   folder = Path(path).resolve().parent
   return shlex.quote(folder.name if folder.parent in [entry.resolve() for entry in system.flavor_dirs()] else str(folder))
-def recipe_path(value):
+def recipe_path(value, dirs=None):
   path = Path(value)
-  return path.resolve() if path.suffix == ".toml" and path.is_file() else system.find_flavor(value) / "recipe.toml"
+  return path.resolve() if path.suffix == ".toml" and path.is_file() else system.find_flavor(value, dirs) / "recipe.toml"
+def emit(report, summary):
+  print(json.dumps(review.summary(report) if summary else report, indent=None if summary else 2, separators=(",", ":") if summary else None))
+def _paths(args):
+  dirs = [Path(args.collection).resolve()] if args.collection else system.flavor_dirs()
+  if args.all and args.recipes: raise UmamiError("Use either --all or specific flavor names.")
+  if args.all:
+    paths = review.recipes(dirs)
+    if paths: return paths
+    raise UmamiError("No recipes found. Check the collection directory.")
+  if not args.recipes: raise UmamiError("Provide flavor names or use --all.")
+  paths = {}
+  for value in args.recipes:
+    path = recipe_path(value, dirs)
+    key = path.parent.name if path.name == "recipe.toml" else path.stem
+    if key in paths: raise UmamiError(f"Duplicate flavor key {key!r}. Check each collection separately.")
+    paths[key] = path
+  return paths
+def cmd_check(args):
+  paths = _paths(args)
+  previous = review.baseline(args.baseline) if args.baseline else None
+  reports = review.check(paths, args.source, previous=previous, full=args.full)
+  missing = sorted(set(previous or {}) - set(paths)) if args.all else []
+  codes = [review.exit_code(r, args.strict) for r in reports]
+  code = 1 if 1 in codes else 2 if 2 in codes or (args.strict and missing) else 0
+  if args.json:
+    result = {"schema": 1, "command": "check", "strict": args.strict, "missing": missing, "exit_code": code,
+              "results": [review.summary(r) for r in reports] if args.summary else reports}
+    print(json.dumps(result, indent=None if args.summary else 2, separators=(",", ":") if args.summary else None))
+  else:
+    ui.say(f"Checking {ui.plural(len(paths), 'flavor')} on {Path(args.source).resolve()}")
+    for row in reports:
+      if row.get("error"):
+        ui.say(f"  error     {row['key']}  {row['error']}")
+        continue
+      label = "review" if row["issues"] and row["status"] == "ok" else row["status"]
+      applied = sum(t["status"] in ("applied", "drift") for t in row["transforms"])
+      ui.say(f"  {label:<9} {row['key']}  {applied}/{len(row['transforms'])} applied")
+      for issue in row["issues"]:
+        prefix = "new " if issue in row.get("new", []) else ""
+        kind = "built-in " if issue.get("kind") == "builtin" else ""
+        ui.say(f"    {prefix}{kind}{issue['id']}  {issue['state']}")
+      for issue in row.get("resolved", []): ui.say(f"    cleared {issue['id']} ({issue['state']})")
+      for tid, match in row.get("match_changes", {}).items(): ui.say(f"    {tid}  {match['before']} -> {match['after']}")
+      if row["runtime"]: ui.say("    Verify in Hyprland  " + ", ".join(row["runtime"]))
+      if args.verbose:
+        for tid, name in row["matches"].items(): ui.say(f"    {tid}  {name}")
+    if missing: ui.say("Missing baseline flavors  " + ", ".join(missing))
+    if code: ui.say("Check failed. Use umami explain <flavor> for details.")
+  return code
+def cmd_explain(args):
+  dirs = [Path(args.collection).resolve()] if args.collection else system.flavor_dirs()
+  recipe = load(recipe_path(args.recipe, dirs))
+  index = SourceIndex(args.source)
+  with tempfile.TemporaryDirectory(prefix="umami-explain-") as tmp:
+    report = plan_tree(recipe, index, Path(tmp) / "tree", full=args.full)
+    review.assess(report, review.inventory(index.root))
+    review.explain(recipe, report, index, [recipe.root.parent, *dirs], args.id)
+  if args.json: emit(report, args.summary)
+  else:
+    ui.say(f"{recipe.name} on {ui.base(report)}")
+    ui.say(f"Recipe  {recipe.path}")
+    for entry in report["explanations"]:
+      ui.say(f"\n{entry['id']}  {entry['status']}  {entry['what']}")
+      ui.say(f"  From {entry['file']}")
+      if entry.get("matched"): ui.say(f"  Matched {entry['matched']}")
+      for line in ui.detail_lines(entry, args.verbose):
+        if line != f"note: applied {entry.get('matched')}": ui.say(f"  {line}")
+      if entry.get("verify"): ui.say(f"  Verify this setting in {entry['verify']} after login.")
+      if proof := entry.get("evidence"):
+        reason = {"literal": "the author's literal check matched", "reverse_patch": "the reverse patch applies",
+                  "exact_replacement": "the exact replacement is present"}[proof["kind"]]
+        ui.say(f"  Review possible upstream replacement in {proof.get('file') or proof.get('source')}. {reason.capitalize()}.")
+      elif candidate := entry.get("candidate"):
+        ui.say(f"  This patch applied in a trial of {recipe.name}. Review before adopting it.")
+        ui.say(f"  {candidate['source']}")
+      elif entry.get("unchecked"): ui.say(f"  Could not check alternatives. {entry['unchecked']}")
+      elif entry["status"] == "stale": ui.say("  No exact upstream match found. Review the current file before changing this recipe.")
+    if not args.id:
+      for line in ui.builtin_lines(report): ui.say(line)
+  return review.exit_code(report, args.strict)
 def cmd_plan(args) -> int:
   recipe, source = load(recipe_path(args.recipe)), Path(args.source).resolve()
   index = SourceIndex(source)
@@ -48,27 +141,28 @@ def cmd_plan(args) -> int:
   with tempfile.TemporaryDirectory(prefix="umami-plan-") as scratch:
     dest = Path(scratch) / "tree"
     report = plan_tree(recipe, index, dest, full=bool(args.full or args.keep), against=against, diff=args.diff)
-    note_package(report, args.source)
+    review.assess(report, review.inventory(source))
+    if against: report["active_changes"] = review.active_changes(report, ui.read_ledger(system.REPORT, {}))
     report["against"] = args.against
     if args.keep:
       target = Path(args.keep)
       if target.exists() or target.is_symlink(): raise UmamiError(f"{target} already exists. Choose a new directory for --keep.")
       subprocess.run(["cp", "-a", "--reflink=auto", "--", str(dest), str(target)], check=True)
-    if args.json: print(json.dumps(report, indent=2))
+    if args.json: emit(report, args.summary)
     else:
       print_report(report, report["files"], recipe_hint(str(recipe.path)), args.verbose)
       if args.files or args.diff: print("\n" + file_list(report["files"]), end="")
       if args.diff: print(report["diff"], end="")
       if args.keep: ui.say(f"Composed tree kept at {args.keep}")
-  return 2 if report["status"] == "failed" else 0
+  return review.exit_code(report, args.strict)
 def cmd_compose(args) -> int:
   report = Composer(load(recipe_path(args.recipe)), Path(args.source), Path(args.out)).run()
-  note_package(report, args.source)
-  if args.json: print(json.dumps(report, indent=2))
+  review.assess(report, review.inventory(Path(args.source).resolve()))
+  if args.json: emit(report, args.summary)
   else:
     print_report(report, verbose=args.verbose)
     ui.say(f"Composed into {args.out}")
-  return 2 if report["status"] == "failed" else 0
+  return review.exit_code(report, args.strict)
 def _run_user_sync(args) -> int:
   if args.login:
     if args.dry_run or args.json: raise UmamiError("Use user-sync --remove --dry-run to preview cleanup.")
@@ -78,21 +172,25 @@ def _run_user_sync(args) -> int:
   if args.remove: return user.remove(everything=args.all, **opts)
   return user.sync(args.recipe, **opts)
 def main(argv=None) -> int:
-  epilog = ("Examples:\n  umami status\n  umami plan examples/zen/recipe.toml\n  sudo umami flavor zen\n\n"
-            "Pass --json to plan, compose, or status for structured output.")
+  epilog = ("Examples:\n  umami status\n  umami plan zen\n  umami check --all\n  umami explain zen\n  sudo umami flavor zen\n\n"
+            "Use --json for structured output. Add --summary for compact triage.")
   parser = argparse.ArgumentParser(prog="umami", description="Compose a flavor recipe onto stock Omarchy.",
                                    epilog=epilog, formatter_class=argparse.RawDescriptionHelpFormatter)
-  if "--version" in (sys.argv[1:] if argv is None else argv):
-    stamp = build.identity()
-    print(f"umami {stamp['version']} ({stamp['revision'][:12]})")
-    return 0
-  parser.add_argument("--version", action="store_true", help="show the version and build revision")
+  parser.add_argument("--version", action=Version, nargs=0, help="show the version and build revision")
   sub = parser.add_subparsers(dest="command", metavar="<command>", required=True)
   flag = lambda *names, **kw: (names, {"action": "store_true", **kw})
-  common = ((("recipe",), {"help": "flavor name, directory or recipe.toml path"}),
+  output = (flag("--summary", help="use compact JSON for triage"), flag("--strict", help="fail on new issues, including stale compatibility edits"),
             (("--source",), {"default": DEFAULT_SOURCE, "help": f"Omarchy tree to compose onto (default {DEFAULT_SOURCE})"}),
             flag("--json", help=JSON_HELP), flag("-v", "--verbose", help="show transform types and informational notes"))
+  common = ((("recipe",), {"help": "flavor name, directory or recipe.toml path"}), *output)
+  collection = ((("--collection",), {"metavar": "DIR", "help": "only use flavors in this collection"}),
+                flag("--full", help="compose the entire tree"))
   commands = [
+      ("check", "check a collection of recipes against one Omarchy tree", cmd_check,
+       ((("recipes",), {"nargs": "*", "help": "flavor names or paths"}), flag("--all", help="check every flavor"),
+        (("--baseline",), {"metavar": "FILE", "help": "compare with a reviewed check --json report"}), *collection, *output)),
+      ("explain", "trace changes and test alternatives for stale patches", cmd_explain,
+       (*common, (("id",), {"nargs": "?", "help": "show only this change"}), *collection)),
       ("status", "show active flavor and last composition result", lambda args: system.status(as_json=args.json, summary=args.summary),
        (flag("--json", help=JSON_HELP), flag("--summary", help="use compact JSON"))),
       ("repair", "inspect or resume interrupted machine changes", lambda args: system.repair(dry_run=args.dry_run, as_json=args.json),
@@ -130,6 +228,7 @@ def main(argv=None) -> int:
     cmd.set_defaults(func=func)
   args = parser.parse_args(argv)
   if getattr(args, "summary", False) and not args.json: parser.error("--summary requires --json")
+  if getattr(args, "summary", False) and getattr(args, "diff", False): parser.error("--summary omits diffs. Use --json --diff for the full report.")
   try: return args.func(args)
   except (UmamiError, OSError, subprocess.SubprocessError) as error:
     if isinstance(error, BrokenPipeError): return 0

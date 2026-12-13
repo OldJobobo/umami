@@ -11,14 +11,14 @@ LUA_HOOK_ANCHORS = (THEME_ANCHOR, 'require("default.hypr.software-rendering")')
 _NOT_STOCK = lambda old, var="OMARCHY_PATH": (old, old.replace('"/usr/share/omarchy"', f'"/usr/share/omarchy" && ${var} != "{{tree}}"'))
 _KEEP_TREE = lambda line: (f"  {line}\n", f'  [[ $OMARCHY_PATH == "{{tree}}" ]] || {line}\n')
 BUILTIN_PATCHES = [
-    ("bin/omarchy-channel-set", "switching channel keeps the flavor", True, *_NOT_STOCK('if [[ -z $dev_checkout && $OMARCHY_PATH != "/usr/share/omarchy" ]]; then')),
-    ("bin/omarchy-channel-set", "switching channel doesn't point Omarchy back at stock", True, *_KEEP_TREE("omarchy-dev-unlink --no-reboot")),
-    ("bin/omarchy-channel-set", "the update after a switch runs from the flavor", True, *_KEEP_TREE("export OMARCHY_PATH=/usr/share/omarchy")),
-    ("bin/omarchy-channel-current", "the channel reads stable or edge, not dev", True, *_NOT_STOCK('if [[ $OMARCHY_PATH != "/usr/share/omarchy" ]]; then')),
-    ("bin/omarchy-version", "the version reads the package's, not dev", True, *_NOT_STOCK('if [[ $omarchy_path != "/usr/share/omarchy" ]]; then', "omarchy_path")),
-    ("bin/omarchy-version-branch", "no dev branch is reported", True, *_NOT_STOCK('[[ $omarchy_path != "/usr/share/omarchy" ]] || exit 1', "omarchy_path")),
-    ("bin/omarchy-update-dev", "omarchy update doesn't treat the tree as a checkout", True, *_NOT_STOCK('[[ $OMARCHY_PATH != "/usr/share/omarchy" ]] || exit 0')),
-    ("bin/omarchy-plugin-enable", "a plugin the flavor removed says so", False, "  fail \"plugin '$id' is not known; run: omarchy-shell shell rescanPlugins\"",
+    ("channel-check", "bin/omarchy-channel-set", "switching channel keeps the flavor", True, *_NOT_STOCK('if [[ -z $dev_checkout && $OMARCHY_PATH != "/usr/share/omarchy" ]]; then')),
+    ("channel-unlink", "bin/omarchy-channel-set", "switching channel doesn't point Omarchy back at stock", True, *_KEEP_TREE("omarchy-dev-unlink --no-reboot")),
+    ("channel-export", "bin/omarchy-channel-set", "the update after a switch runs from the flavor", True, *_KEEP_TREE("export OMARCHY_PATH=/usr/share/omarchy")),
+    ("channel-current", "bin/omarchy-channel-current", "the channel reads stable or edge, not dev", True, *_NOT_STOCK('if [[ $OMARCHY_PATH != "/usr/share/omarchy" ]]; then')),
+    ("version", "bin/omarchy-version", "the version reads the package's, not dev", True, *_NOT_STOCK('if [[ $omarchy_path != "/usr/share/omarchy" ]]; then', "omarchy_path")),
+    ("version-branch", "bin/omarchy-version-branch", "no dev branch is reported", True, *_NOT_STOCK('[[ $omarchy_path != "/usr/share/omarchy" ]] || exit 1', "omarchy_path")),
+    ("update-dev", "bin/omarchy-update-dev", "omarchy update doesn't treat the tree as a checkout", True, *_NOT_STOCK('[[ $OMARCHY_PATH != "/usr/share/omarchy" ]] || exit 0')),
+    ("plugin-enable", "bin/omarchy-plugin-enable", "a plugin the flavor removed says so", False, "  fail \"plugin '$id' is not known; run: omarchy-shell shell rescanPlugins\"",
      '  grep -qxF -- "$id" "{tree}/.flavor/removed" 2>/dev/null &&\n'
      '    fail "plugin \'$id\' is not available: this machine\'s flavor removes it (see: umami status)"\n'
      '  fail "plugin \'$id\' is not known; run: omarchy-shell shell rescanPlugins"'),
@@ -40,6 +40,7 @@ class Result:
   what: str = ""
   origin: str = "recipe.toml"
   matched: str = ""
+  verify: str = ""
 def describe(transform) -> str:
   opts = transform.options
   short = lambda val, limit=48: val if len(val) <= limit else val[:limit - 1] + "…"
@@ -147,6 +148,7 @@ class Composer:
     try: chunk = f"hl.config({lua.literal(lua.nested(transform.get('path'), transform.get('value')))})"
     except ValueError as error: raise RecipeError(str(error)) from error
     if (leaf := transform.get("path").split(".")[-1]) not in self._hypr_index()[2]:
+      result.verify = "Hyprland"
       result.warnings.append(f"{leaf} is not set anywhere in Omarchy's defaults; Hyprland validates it at load")
     self.add_lua(transform, f"lua.set {transform.get('path')}", chunk, result)
   def _dispatcher(self, transform) -> str:
@@ -323,14 +325,14 @@ class Composer:
             f"[{name}.bar] remove names {wid}, a {ks}: turning it off stops part of Omarchy, so it needs code = true in [flavor]"))
   def builtin_patches(self) -> list:
     results = []
-    for rel, why, path_type, old, new in self.BUILTIN_PATCHES:
+    for identity, rel, why, path_type, old, new in self.BUILTIN_PATCHES:
       text = path.read_text(errors="replace") if (path := self.dest / rel).is_file() else ""
       if path_type and "OMARCHY_PATH_TYPE" in text: status = "upstream"
       elif text.count(old) == 1:
         path.write_text(text.replace(old, new.format(tree=self.LIVE_TREE)))
         status = "applied"
       else: status = "stale"
-      results.append({"file": rel, "why": why, "status": status})
+      results.append({"id": identity, "file": rel, "why": why, "status": status})
     return results
   def run(self) -> dict:
     require(self.source.is_dir(), f"source directory not found: {self.source}")
@@ -351,6 +353,8 @@ class Composer:
     builtin, blocking = self.builtin_patches(), [res for res in self.results if res.required and res.status in ("stale", "failed")]
     status = "failed" if blocking else ("degraded" if any(res.status != "applied" for res in self.results) else "ok")
     report = {
+        "compatibility": "stale" if any(p["status"] == "stale" for p in builtin) else "ok",
+        "pins": {p["id"]: p["commit"] for p in self.recipe.plugins},
         "groups": list(self.recipe.groups), "plugin_origins": self.recipe.plugin_origins,
         "flavor": self.recipe.name, "code": [f"{tid}: {r}" for tid, r in self.recipe.code_transforms], "recipe": str(self.recipe.path), "source": str(self.source),
         "source_version": (self.source / "version").read_text().strip() if (self.source / "version").is_file() else "", "status": status, "builtin": builtin,

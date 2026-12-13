@@ -95,7 +95,7 @@ class SourceIndex:
             stamp = _signature(path)
             if not stamp or not stat.S_ISREG(stamp[-1]): return None
             self._files[path] = (stamp, None)
-    scope.writes.update(p[0] for p in compose.BUILTIN_PATCHES)
+    scope.writes.update(p[1] for p in compose.BUILTIN_PATCHES)
     scope.writes.update(("default/hypr/omarchy.lua", compose.LOCKED_ENTRY))
     scope.generated.update((compose.FLAVOR_LUA, compose.OVER_THEME_LUA, compose.LOCKED_LUA))
     return scope

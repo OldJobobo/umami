@@ -105,9 +105,11 @@ def update_notice(report: dict) -> tuple:
   if report["status"] == "failed":
     blocking = [t["id"] for t in off if t.get("required", True) and t["status"] in ("stale", "failed")]
     return (f"Flavor {name} could not be reapplied", f"{', '.join(blocking) or 'A required change'} no longer applies to {ver}. {tail}", "critical")
-  if off:
+  if off or ui.stale_builtins(report):
     notes = "; ".join(f"{t['id']} {t['status']}" for t in off)
-    return (f"Flavor {name} reapplied, with changes", f"On {ver}: {count - len(off)} of {count} changes applied; {notes}. See: umami status", "normal")
+    if ui.stale_builtins(report): notes = (notes + ". " if notes else "") + "Some Umami compatibility edits no longer apply"
+    applied = count - sum(t["status"] in ("stale", "failed") for t in off)
+    return (f"Flavor {name} reapplied, with changes", f"On {ver}: {applied} of {count} changes applied; {notes}. See: umami status.", "normal")
   return (f"Flavor {name} reapplied", f"All {count} changes applied to {ver}.", "normal")
 def notify_sessions(title: str, body: str, urgency: str = "normal"):
   for entry in sorted(Path("/run/user").iterdir()) if Path("/run/user").is_dir() else ():
@@ -667,7 +669,7 @@ def status_data():
   elif receipt.get("status") == "pending" and receipt.get("issues"):
     next_cmd = "umami user-sync --remove --review" if receipt.get("scope") == "remove" else "umami user-sync --review"
   elif report and configured == str(TREE) and session and session != configured: next_cmd = "Reboot to start the flavor."
-  elif report and ui.problems(report): next_cmd = f"umami explain {shlex.quote(str(RECIPE))}"
+  elif report and (ui.problems(report) or ui.stale_builtins(report)): next_cmd = f"umami explain {shlex.quote(str(RECIPE))}"
   packages = ui.read_ledger(STATE / "package-results.json", {})
   return {"schema": 1, "package_actions": packages.get("actions", []) if packages.get("operation_id") == op.get("id") else [], "next_boot": configured, "this_session": session or None, "report": report, "last_attempt": op or None,
           "activation": activation or None, "user": receipt or None, "locks": locked_items(report) if report else [],

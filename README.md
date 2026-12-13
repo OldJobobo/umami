@@ -4,36 +4,44 @@ Make Omarchy your own without forking it. A flavor is a recipe of changes: setti
 
 Each change targets something by meaning, such as a setting's path, a key chord or a line of code, and checks that it is still there. When an update moves something a change depends on, umami skips that one change, tells you, and applies the rest.
 
-umami is an unofficial add-on for Omarchy, and a prototype. It has been verified in a VM on Omarchy 4.5.0 stable (install, desktop, shell, updates, falling back to stock, uninstall), from the package, and across a switch from stable 4.5.0 to edge. It has not yet been tested across a stable release bump.
+Umami is an unofficial Omarchy add-on. It needs Python 3.11 or newer. You can try it directly from this checkout before installing anything.
+
+## First preview
+
+```sh
+bin/umami plan zen
+bin/umami plan zen --diff
+bin/umami check --all
+```
+
+A preview builds in a temporary directory. It checks the recipe against the installed Omarchy files and looks up installed packages. It leaves your desktop, user preferences and package database alone. A successful preview can still require packages, plugin consent or a live Hyprland check.
 
 ## Install
 
-umami isn't in a package repository yet. Build the package from this checkout and install it:
+Build the committed revision on Arch with `makepkg`. The build prints the path to its one package on standard output. Keep your prior package for rollback.
 
 ```sh
-packaging/build
-sudo pacman -U packaging/out/umami-*.pkg.tar.zst
-```
-
-Then pick a flavor:
-
-```sh
+pkg=$(packaging/build) &&
+  packaging/verify "$pkg" &&
+  sudo pacman -U "$pkg"
+umami --version
+umami plan zen
 sudo umami flavor zen
 ```
 
-From stock Omarchy, reboot to start the flavor. From one flavor to another, the switch happens live: Hyprland reloads and the shell restarts.
+Reboot when moving from stock Omarchy to a flavor. Between active flavors, Umami requests a live reload. Run `umami status` from the desktop to check that Hyprland, the shell and your user settings finished. A separate user prompt handles plugins and suites.
 
-To take a flavor off the machine, run `sudo umami remove` and reboot. It points Omarchy back at stock and removes what the flavor added:
+## Return to stock
 
-- in your session, your theme, bar, settings and launchers go back to what they were before the flavor, unless you've changed them since, and it asks whether to remove the plugins it added. Each change is undone in turn, newest first, so what a later flavor or a lock changed comes off before what was under it.
-- the packages it installed, after listing them and any dependencies that would go with them, unless something else needs them. Packages you had before are never touched, a package someone removed and installed again since stays, and a shell suite's package stays while a user still has the suite.
-- what it changed on the machine (`[system]`) and the stock apps it removed.
+- `sudo umami disable` selects stock for the next boot and keeps the flavor for `sudo umami enable`.
+- `sudo umami remove` restores owned machine changes and offers to uninstall packages that Umami installed. It checks dependencies and lists the proposed removal. `--yes` answers the package question only.
+- Each user reviews their own plugins and suites. Choose **Keep** to take ownership across later flavor changes and pin updates. Review again with `umami user-sync --remove --review`. A user who is signed out gets cleanup at the next stock login. Preview with `umami user-sync --remove --dry-run`.
+- Reboot if the current session still uses the tree. A later update or another `sudo umami remove` cleans up the retired files. A separate dev checkout stays linked.
+- To uninstall Umami itself, finish removal and any user cleanup first, then run `sudo pacman -R umami`. Preserve any remaining undo records until you have verified the result.
 
-Both `sudo umami flavor` and `sudo umami remove` take a snapper snapshot first, as `omarchy update` does, so the boot menu can go back to before them. The flavor stays available, so `sudo umami flavor <name>` installs it again. Everyone else gets their things back and the plugin question at their next login, whatever Omarchy runs then (`umami user-sync --remove --dry-run` shows what it would do). If Omarchy is dev-linked to a checkout, that link stays. The flavor's files stay until no session runs from them. Flavors installed before umami recorded packages and the old theme and bar keep those as they are.
+Before switching or removing, Umami requests a Snapper snapshot. Check the reported subvolume and number. A snapshot of `/` may leave a separate home subvolume untouched. If the snapshot was unavailable, Umami reports that outcome. The undo records only cover changes Umami recorded.
 
-To only switch back to stock and keep everything, run `sudo umami disable` and reboot. Removing the package (`sudo pacman -R umami`) does that first; after the reboot you can delete `/etc/umami` and `/var/lib/umami`.
-
-umami won't switch while Omarchy is dev-linked to a checkout. Run `omarchy dev unlink` first.
+If Omarchy is dev-linked, run `omarchy dev unlink` before switching.
 
 ## Flavors that come with it
 
@@ -50,58 +58,42 @@ Each recipe's comments say what it changes and which keys move.
 
 ## Everyday use
 
-```sh
-umami status                     # which flavor runs, and how its last composition went
-sudo umami flavor <name>         # switch to a flavor, or reapply one you edited
-umami plan path/to/recipe.toml   # what a recipe would do, without changing anything
-sudo umami remove                # take the flavor off: back to stock, with its packages, plugins, theme and bar
-sudo umami disable               # back to stock from the next boot, keeping everything
-sudo umami enable                # the flavor again from the next boot
-```
+| Goal | Command |
+| --- | --- |
+| Check this session, next boot, active build and last attempt | `umami status` |
+| Compare a recipe with the published tree | `umami plan zen --against active --diff` |
+| See files and permission changes against stock | `umami plan zen --files` |
+| Trace a change back to its recipe | `umami explain zen no-animations` |
+| Make a self-contained copy to edit | `umami export zen --out ./my-zen` |
+| Apply the edited copy | `sudo umami flavor ./my-zen` |
+| Inspect unfinished machine changes | `sudo umami repair --dry-run` |
+| Retry a failed user setup | `umami user-sync` |
+| Answer pending plugin questions | `umami user-sync --review` |
 
-Your own flavors go in `~/.config/umami/flavors/<name>/recipe.toml`, with any files the recipe uses beside it. `sudo umami flavor <name>` looks there first, then in the flavors that come with umami (`/usr/share/umami/flavors`). A path to a recipe directory works too. The flavor that runs is the copy made in `/etc/umami` when you switched, so after editing a recipe, run `sudo umami flavor <name>` again.
-
-When you switch from one flavor to another, its packages and your theme and bar stay; `umami remove` is what takes them away. Plugins the old flavor installed that the new one doesn't use are offered for removal once. Keep them and they become yours. Plugins you installed yourself are never touched.
+Names resolve first in `~/.config/umami/flavors`, then in the bundled flavors. A checkout uses `examples/` for its bundled recipes. Use an explicit path like `./my-zen` to select a directory elsewhere. The name in `[flavor]` identifies the flavor in reports. Give your copy its own name before switching. Reapply edits with `sudo umami flavor ./my-zen` to update the installed copy in `/etc/umami`.
 
 ## After an Omarchy update
 
-You don't need to do anything. When `omarchy update` upgrades Omarchy, a pacman hook composes your flavor onto the new version as part of the same update. Each logged-in user then gets a desktop notice saying how it went.
+The pacman hook recomposes the installed recipe. Optional changes can be skipped while the rest applies. If a required change fails, the last published tree remains available to the running session. Umami tries to select stock for the next boot. Confirm the boot target in `umami status`.
 
-Most of the time every change applies again. When one doesn't:
+```sh
+umami status
+umami explain /etc/umami
+umami plan ./my-zen --source /usr/share/omarchy --diff
+```
 
-- A **stale** change is one whose target Omarchy changed. It is skipped, and the rest of the flavor applies. Your desktop keeps working, without that one change.
-- A change marked `required = true` that can't apply stops the flavor. The running session is left alone, and from the next boot Omarchy runs stock until the recipe is fixed.
+`explain` shows where each change came from, which diff variant applied and which settings need checking in Hyprland. For a stale patch it looks for exact evidence or tests an alternative with the same ID from another flavor. A suggestion still needs review. Compare the actual behavior before retiring a change. Edit the source recipe, preview again and reapply it.
 
-### Fixing a stale change
+If an update arrives during another machine change, the hook records a pending update and returns to pacman. After that change finishes, check `umami status`. Run `sudo umami recompose` if the pending update remains.
 
-1. See which change it is and why:
+### Recover an interrupted switch
 
-   ```sh
-   umami status
-   ```
+1. Run `umami status` in the affected desktop session. The active flavor and the last attempted switch can differ.
+2. Run `sudo umami repair --dry-run` to inspect the machine journal. Check the operation, paths and suggested actions.
+3. Run `sudo umami repair` for the verified steps and inspect status again. A staged rollback or completed package transaction can require another check. Umami leaves independent edits in place and asks for review when it cannot prove that a retry is safe.
+4. Use `umami refresh` to retry a failed shell refresh. A successful `umami user-sync` can finish settings while an earlier shell failure still needs attention.
 
-   Each stale change is listed with the file and line that no longer matched.
-
-2. Decide what it still needs:
-   - **Omarchy has it now**, for example the pull request a `diff` carried was merged: delete the transform from the recipe.
-   - **You don't want it any more**: delete it from the recipe.
-   - **You still want it**: bring it up to date with the new Omarchy. For a `diff`, rebase the branch it came from onto current Omarchy and write the diff out again. If the recipe also runs on an older Omarchy, keep the old diff as a later entry in `sources`, since the first one that applies wins. For a `patch`, update its anchor to the new text. For `bind.replace` or `bind.remove`, check what the key is bound to now.
-
-3. Check the changed recipe. This changes nothing on the system:
-
-   ```sh
-   umami plan path/to/recipe.toml
-   ```
-
-   It should end with `Everything applies.`
-
-4. Apply it:
-
-   ```sh
-   sudo umami flavor <name>
-   ```
-
-A flavor in `~/.config/umami/flavors` is yours to edit. A flavor that comes with umami is fixed by a new umami release, and until then the rest of it keeps working.
+Root checks machine state. Each user keeps their own private sync and undo records. One user's completion cannot confirm another user's session.
 
 ## Writing a flavor
 
@@ -127,6 +119,31 @@ keys = "SUPER + CTRL + ALT + W"
 ```
 
 Save it as `~/.config/umami/flavors/mine/recipe.toml`, check it with `umami plan ~/.config/umami/flavors/mine/recipe.toml`, and start it with `sudo umami flavor mine`.
+
+### Shared changes
+
+Put a group in `shared/<group>/recipe.toml` next to your flavor directories. The bundled [reduced effects group](examples/shared/reduced-effects/recipe.toml) is used by both Zen and Server. A group contains only `[[transform]]` and `[[plugin]]` tables. Its source paths are relative to the group.
+
+```toml
+[flavor]
+name = "reading"
+include = ["reduced-effects"]
+exclude = ["reduced-effects:no-blur"]
+```
+
+Groups apply in list order, then local changes apply. Resolve a duplicate ID, overlapping binding, setting, JSON key or competing plugin pin explicitly. Exclude the old change with `group:id` or the plugin with `group:plugin:id` before adding your replacement. The consuming recipe must opt into code even when a group supplies it. A group cannot include another group.
+
+Use `umami export reading --out ./portable` to copy a flavor and its selected groups. Export and installation copy the recipe directory and group assets, excluding Git internals. Keep unrelated private files outside these folders. The embedded `shared/` directory travels with the copy. Later edits to the original collection need a new export or switch.
+
+### Check a collection
+
+```sh
+umami check --all --collection ./flavors
+umami check --all --collection ./flavors --json --summary > reviewed.json
+umami check --all --collection ./flavors --source ./next-omarchy --baseline reviewed.json --strict
+```
+
+Only use a baseline whose issues you have reviewed. The comparison matches flavor directories and change IDs, reports new and cleared issues, and names changed fallback selections. `--strict` fails on new degradation, including stale built-in edits and missing baseline flavors during `--all`. A required failure always blocks. Without a baseline, every current issue counts. Omit `--collection` to use the usual search directories.
 
 ### Declarative flavors, and flavors that run code
 
@@ -299,6 +316,45 @@ Enabling `sshd` turns password logins off first, the way `omarchy-setup-security
 
 Switching to another flavor undoes what it doesn't also set, and `umami remove` undoes all of it: each service goes back to how it was, the boot target and sleep come back, and umami's sshd and firewall settings go. A service the flavor started is disabled but not stopped, so an SSH or Tailscale session running the removal isn't cut off; it stops at the next boot.
 
+### Translated strings and menu entries
+
+Use `json.add` for top-level literal keys in a JSON or JSONC object. `menu.add` targets Omarchy's menu, keeps its comments and places a group of entries before or after an existing menu ID. Both require `code = true`. Missing anchors and already occupied keys make the edit stale.
+
+```toml
+[flavor]
+name = "tools"
+code = true
+
+[[transform]]
+id = "tools-menu"
+type = "menu.add"
+before = "setup.default"
+entries = { "setup.tools" = { label = "Tools", action = "omarchy-menu" } }
+
+[[transform]]
+id = "tools-label"
+type = "json.add"
+file = "default/i18n/en/menu.json"
+entries = { "setup.tools" = { label = "Tools" } }
+```
+
+When a command patch and its menu entry need to apply together, attach one or more `[[transform.edits]]` tables under a `diff`. Each edit uses the fields above except `id`. An optional `for_source` selects a specific variant. Keep edited JSON files out of the patch itself. Umami checks the patch and all its selected edits before applying that variant.
+
+```toml
+[[transform]]
+id = "tools"
+type = "diff"
+sources = ["tools.diff", "tools-older.diff"]
+satisfied_if = { file = "bin/omarchy-tools", contains = "omarchy:summary=Open tools" }
+
+[[transform.edits]]
+type = "menu.add"
+before = "setup.default"
+entries = { "setup.tools" = { label = "Tools", action = "omarchy-tools" } }
+```
+
+`satisfied_if` supplies literal evidence for `explain`. It never changes whether a required transform blocks a switch. Recipe keys are checked at load time so a misspelled option gets a field-specific error.
+
 ### Transforms
 
 | Type | Keys | Notes |
@@ -307,6 +363,7 @@ Switching to another flavor undoes what it doesn't also set, and `umami remove` 
 | `lua` | `code`, or `source` (a `.lua` file in the recipe) | Raw Lua for `flavor.lua`, for what no other transform covers, such as a plugin's own binding snippet. Guard anything that can fail |
 | `bind.add` / `bind.replace` | `keys`, `description`, and `run` (a command string, or a table such as `{ launch = "foot" }`), `lua` (a raw dispatcher) or `action` | `bind.replace` needs the chord bound literally upstream |
 | `bind.remove` | `keys` | |
+| `json.add` / `menu.add` | `entries`, optional `before` or `after`, `file` for JSON | Insert literal keys, preserving surrounding text |
 | `file.add` | `path`, `source`, `mode`?, `upstream_sha256`? | When replacing an upstream file, record its hash to detect drift |
 | `file.remove` | `path` | |
 | `patch` | `file`, `anchor`, and one of `insert_before`, `insert_after` or `replace_with` | The anchor must occur exactly once |
@@ -333,35 +390,29 @@ Each transform ends up with one of four statuses:
 
 ## Output for scripts and agents
 
-umami writes plain sentences for people, ending with the next command to run. `-v` adds each change's type and any notes.
+Use `-v` for transform types, fallback choices and detailed notes. Color is optional and status words remain available in plain text. For automation, use the JSON interface.
 
-```
-Flavor shibumi, declarative: nothing in it runs as written · onto omarchy-dev 4.0.0.r8031.ge6aec97-1
-Changes: all 8 changes apply
-  soft-corners       decoration.rounding = 6
-  room-between       general.gaps_in = 6
-  room-around        general.gaps_out = 12
-  ...
-At each user's first login, theirs to change afterwards: theme Solitude
-Installed with the flavor, each user asked before a plugin or suite: packages shibumi-shell · plugin suites shibumi (shibumi-shell's installer)
-Files against stock: 1 added · 7 changed (--files lists them, --diff shows the changes)
-Everything applies.
-Install it with: sudo umami flavor examples/shibumi
+```sh
+umami plan zen --json --summary
+umami check --all --strict --json
+umami explain zen no-animations --json
+umami status --json --summary
+umami user-sync --dry-run --json
+sudo umami repair --dry-run --json
 ```
 
-Scripts and agents should use `--json` on `plan`, `compose` and `status`. It prints the complete report and nothing else: each change's `status`, `what`, `detail` and `warnings`; for `plan`, the files that differ from stock (and the unified diff with `--diff`); for `status`, where Omarchy runs from now (`this_session`) and after the next boot (`next_boot`).
-
-The exit code is 2 when a required change fails, 1 when umami can't do what was asked (with `Error: ...` on stderr), and 0 otherwise. In pacman's output, umami writes one `umami:` line, plus one for each problem.
+- `plan`, `compose`, `check`, `explain` and `status` have both full JSON and a compact `--json --summary` form. `schema` identifies the format. A summary is for triage. Inspect the full report and diff before authorizing a switch.
+- `plan` reports declared packages separately from what is installed and missing. A custom `--source` leaves installed-package state unchecked. Removal candidates still need dependency checks and approval. `--against active` includes declaration changes as well as the actual tree comparison.
+- A composition report's `status` describes recipe changes. Check `issues` for compatibility edits and `unverified` for later checks. `status --json` separates the active report, last attempt, activation and user receipt. A refresh request can still be pending or running.
+- A preview or collection check exits 0 when accepted, 1 for operational or recipe errors and 2 for a blocked composition or strict failure. User sync exits 1 on failed actions. Pending choices appear in JSON. Repair exits 2 if review is needed. The pacman hook reports handled failures through status and a notification, and returns 0 to pacman.
 
 ## How it works
 
-- umami copies stock Omarchy from `/usr/share/omarchy` with real files (`cp -rL --reflink=auto`), applies the recipe, and swaps the result into `/var/lib/umami/tree`. It points `/etc/omarchy.conf` and sudo's `secure_path` at that tree, and marks it `OMARCHY_PATH_TYPE=flavor` so Omarchy treats it as a package install, not a dev checkout. The package's `bin/` is symlinks into `/usr/bin`, and Omarchy's privileged commands refuse to run unless they resolve to `$OMARCHY_PATH/bin/<name>`, hence the real copy.
-- Hyprland changes become one generated module, `default/hypr/flavor.lua`, loaded from `default/hypr/omarchy.lua` after Omarchy's defaults and before the theme and `~/.config/hypr`. It calls the same APIs Omarchy does (`hl.config`, `o.rebind`, `hl.unbind`). `over_theme` settings go in `flavor-over-theme.lua`, right after the theme. Locked ones go in `flavor-locked.lua`, at the end of `toggles.lua`, which loads after the user's files.
-- The pacman hook (`90-umami.hook`) recomposes into `tree.new` inside the update transaction and then swaps it in, in one step (`renameat2` with `RENAME_EXCHANGE`), so Omarchy's migrations run from the composed tree and the tree is never missing. One umami at a time changes the machine: the hook waits for a `umami flavor` in progress, and the other way round. A composition that fails, or stops on an error, leaves the running session as it is and points the next boot at stock.
-- `umami user-sync` runs as each user at login: defaults, locks, plugins and suites. Before each change it records what the change replaces in `~/.local/state/umami/undo.json`, which `umami remove` works back through. An autostart entry (`/etc/xdg/autostart/umami.desktop`) runs `umami user-sync --login` in every session; after a flavor is removed it puts that user's things back once, and otherwise does nothing.
-- Switching from stock changes `OMARCHY_PATH`, which the session reads once at login, so it needs a reboot. Between flavors the path stays the same and only the tree changes, so `umami flavor` swaps it and has your session run `umami refresh`: Hyprland reloads, the shell restarts, and the user layer runs as at login.
-- The tree carries a `.git` with no upstream, so `omarchy-update-dev` skips it instead of stopping the update. It is registered as a system git `safe.directory` because it is root-owned. Both go away once Omarchy has a flavor mode.
-- The last composition's report is `/var/lib/umami/report.json`, which `umami status` reads. The tree keeps its own copy in `.flavor/`, beside the recipe it was composed from.
+- Previews stage writable copies of affected files and share read-only indexes during batch checks. Uncertain scope falls back to a full tree. `--full` forces that path. `plan --keep DIR`, `compose`, switching and updates always build complete trees.
+- A switch stages and validates the complete recipe before changing packages, then rechecks the inputs before publishing. Umami exchanges the tree under `/var/lib/umami`, verifies the recipe, report and boot settings, and keeps recovery data until publication is confirmed.
+- The active `report.json` is separate from `operation.json` and `activation.json`. A matching tree report lives at `tree/.flavor/report.json`. An operation ID connects those records to the user's `~/.local/state/umami/session.json`. Machine changes and user changes have separate undo histories.
+- Hyprland loads `flavor.lua` before the theme and user settings, `flavor-over-theme.lua` after the theme, and `flavor-locked.lua` after user settings. A live switch asks Hyprland to reload and restarts the shell. User sync records the outcome after the shell responds.
+- A package update can replace Omarchy independently. The hook uses a nonblocking lock and publishes only a checked tree. A failed attempt leaves the earlier active report available for diagnosis.
 
 ## Development
 
@@ -379,12 +430,12 @@ bin/umami compose examples/zen/recipe.toml --out DIR
 Run the tests:
 
 ```sh
-python3 -I -m unittest discover -s tests -t .
+python3 -I -B -W error -m unittest discover -s tests -t .
 ```
 
 umami needs Python 3.11 or later and only its standard library, which stock Omarchy already has.
 
-`./install.sh <recipe-dir>` and `./uninstall.sh` are the older prototype installer, kept for VM testing without a package.
+See [release checks](docs/release.md) for package verification, the compatibility matrix and the disposable desktop test. The older `install.sh` and `uninstall.sh` entry points are for unpackaged VM testing.
 
 [The design](docs/design.md) explains why umami works the way it does: the problem, prior art, the architecture, the trust model and the decisions taken. [Flavors as a reproducible environment layer](docs/future-machine-setups.md) is an exploratory sketch of how a machine provisioner could use a pinned flavor to rebuild a setup. It is not implemented or planned.
 

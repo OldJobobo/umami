@@ -35,4 +35,6 @@ package() {
     cp -r --no-preserve=ownership "examples/$flavor/." "$pkgdir/usr/share/umami/flavors/$flavor/"
   done
   install -Dm644 README.md "$pkgdir/usr/share/doc/umami/README.md"
+  install -Dm644 -t "$pkgdir/usr/share/doc/umami/docs" docs/*.md
+  ln -s ../../umami/flavors "$pkgdir/usr/share/doc/umami/examples"
 }

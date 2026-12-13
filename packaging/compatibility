@@ -98,7 +98,10 @@ def matrix(args, box):
   for extra in args.collection:
     additions = sorted(extra.resolve().glob("*/recipe.toml"))
     if not additions: raise ValueError(f"no recipes found in {extra}")
-    for path in additions: recipes[f"{extra.name}/{path.parent.name}"] = path
+    for path in additions:
+      key = f"{extra.name}/{path.parent.name}"
+      if key in recipes: raise ValueError(f"duplicate recipe label {key}. Give each collection a unique folder name.")
+      recipes[key] = path
   def check(name, source):
     if name in result["bases"]: raise ValueError(f"duplicate base {name}")
     print(f"{name} · {len(recipes)} flavors", file=sys.stderr, flush=True)

@@ -14,5 +14,5 @@ pre_remove() {
 
 post_remove() {
   git config --system --unset-all safe.directory /var/lib/umami/tree 2>/dev/null || true
-  echo "After the reboot you can delete /etc/umami and /var/lib/umami."
+  echo "Keep remaining Umami state until you have verified user and machine cleanup."
 }

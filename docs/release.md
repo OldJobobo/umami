@@ -10,10 +10,13 @@ git diff --check
 shellcheck install.sh uninstall.sh packaging/build packaging/verify
 ruff check --select F umami tests bin/umami packaging/compatibility
 pkg=$(packaging/build)
+test "$(packaging/build)" = "$pkg"
 packaging/verify "$pkg" python3.11 python3.12 python3.13 python3.14
 ```
 
 Give `packaging/verify` explicit interpreter paths if needed. With no interpreter arguments it uses `python3`. It extracts the archive into a temporary directory, checks the stamp and installed files, then runs the matching revision's tests against the extracted modules. It runs `namcap` when available. Investigate errors and review dependency warnings. Umami shells out to Git and expects an Omarchy installation.
+
+The second build compares the archive byte for byte and leaves an existing package alone. Use the same build environment and temporary directory root. Arch records the working directory, installed packages and tool versions in the archive. Each revision uses a private staging directory under `TMPDIR` or `/tmp`. If it already exists, check for an active build before moving an interrupted one aside.
 
 Keep the previous verified archive and the candidate in separate files. Check the previous package's version with `pacman -Qp` and compare its extracted files against your working installation. Equal version numbers alone are insufficient for older builds. Record both SHA-256 hashes. Test the downgrade in the disposable guest.
 

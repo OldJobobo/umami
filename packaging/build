@@ -3,9 +3,15 @@
 set -euo pipefail
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
 revision=$(git -C "$root" rev-parse --verify HEAD)
+# makepkg stores the absolute working directory in .BUILDINFO. Acquire a
+# predictable directory exclusively and never reuse an interrupted build.
+work="$(cd -- "${TMPDIR:-/tmp}" && pwd -P)/umami-build-$revision"
+if ! mkdir -m 0700 -- "$work"; then
+  printf 'Cannot create %s. Check for a running or interrupted build.\n' "$work" >&2
+  exit 1
+fi
+trap 'rm -rf -- "$work"' EXIT
 count=$(git -C "$root" rev-list --count "$revision")
 epoch=$(git -C "$root" show -s --format=%ct "$revision")
 export SOURCE_DATE_EPOCH=$epoch
@@ -32,9 +38,12 @@ mapfile -t outputs < "$work/outputs"
 [[ ${#outputs[@]} == 1 && -f ${outputs[0]} ]] || { echo "Expected one Umami package" >&2; exit 1; }
 dest="$root/packaging/out/${outputs[0]##*/}"
 mkdir -p "$root/packaging/out"
-if [[ -e $dest ]] && ! cmp -s "${outputs[0]}" "$dest"; then
-  echo "A different archive already exists at $dest. Keep it separately before rebuilding." >&2
-  exit 1
+if [[ -e $dest || -L $dest ]]; then
+  if [[ ! -f $dest || -L $dest ]] || ! cmp -s "${outputs[0]}" "$dest"; then
+    echo "A different archive already exists at $dest. Keep it separately before rebuilding." >&2
+    exit 1
+  fi
+else
+  install -m 0644 "${outputs[0]}" "$dest"
 fi
-install -m 0644 "${outputs[0]}" "$dest"
 printf '%s\n' "$dest"

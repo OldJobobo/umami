@@ -1,14 +1,39 @@
 #!/bin/bash
-# Build the umami pacman package from this checkout's HEAD.
-#   packaging/build            -> packaging/out/umami-<ver>-1-any.pkg.tar.zst
+# Build one reproducible package using the contents of the current commit.
 set -euo pipefail
+
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-ver=$(sed -n 's/^pkgver=//p' "$root/packaging/arch/PKGBUILD")
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-cp "$root/packaging/arch/PKGBUILD" "$root/packaging/arch/umami.install" "$work/"
-git -C "$root" archive --format=tar.gz --prefix="umami-$ver/" -o "$work/umami-$ver.tar.gz" HEAD
-(cd "$work" && makepkg --nodeps --noconfirm --cleanbuild >/dev/null)
+revision=$(git -C "$root" rev-parse --verify HEAD)
+count=$(git -C "$root" rev-list --count "$revision")
+epoch=$(git -C "$root" show -s --format=%ct "$revision")
+export SOURCE_DATE_EPOCH=$epoch
+if [[ -n $(git -C "$root" status --porcelain) ]]; then
+  printf 'Building %s. Uncommitted files are excluded.\n' "$revision" >&2
+fi
+git -C "$root" show "$revision:packaging/arch/PKGBUILD" > "$work/PKGBUILD"
+git -C "$root" show "$revision:packaging/arch/umami.install" > "$work/umami.install"
+version=$(git -C "$root" show "$revision:umami/build.py" | sed -n 's/^VERSION = "\([^"]*\)"$/\1/p')
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid version in umami/build.py" >&2; exit 1; }
+ver="$version.r$count.g${revision:0:12}"
+archive="$work/umami-$ver.tar.gz"
+git -C "$root" archive --format=tar.gz --prefix="umami-$ver/" -o "$archive" "$revision"
+digest=$(sha256sum "$archive" | cut -d' ' -f1)
+sed -i -e "s/^pkgver=.*/pkgver=$ver/" -e "s/^_revision=.*/_revision=$revision/" \
+  -e "s/^sha256sums=.*/sha256sums=('$digest')/" "$work/PKGBUILD"
+(
+  cd "$work"
+  makepkg --nodeps --noconfirm --cleanbuild >&2
+  makepkg --packagelist > "$work/outputs"
+)
+mapfile -t outputs < "$work/outputs"
+[[ ${#outputs[@]} == 1 && -f ${outputs[0]} ]] || { echo "Expected one Umami package" >&2; exit 1; }
+dest="$root/packaging/out/${outputs[0]##*/}"
 mkdir -p "$root/packaging/out"
-cp "$work"/umami-*.pkg.tar.zst "$root/packaging/out/"
-ls "$root"/packaging/out/umami-*.pkg.tar.zst
+if [[ -e $dest ]] && ! cmp -s "${outputs[0]}" "$dest"; then
+  echo "A different archive already exists at $dest. Keep it separately before rebuilding." >&2
+  exit 1
+fi
+install -m 0644 "${outputs[0]}" "$dest"
+printf '%s\n' "$dest"

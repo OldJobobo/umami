@@ -2,7 +2,8 @@
 #
 # Built from this checkout by ../build (which makes the source tarball).
 pkgname=umami
-pkgver=0.1.0
+pkgver=0.2.0
+_revision=unknown
 pkgrel=1
 pkgdesc="Flavors for Omarchy: a recipe of changes recomposed onto stock Omarchy on every update"
 arch=(any)
@@ -11,12 +12,14 @@ license=(MIT)
 depends=(omarchy python git)
 install=umami.install
 source=("$pkgname-$pkgver.tar.gz")
-sha256sums=(SKIP)
+sha256sums=(generated-by-packaging-build)
 
 package() {
   cd "$pkgname-$pkgver"
   install -Dm755 bin/umami "$pkgdir/usr/lib/umami/bin/umami"
   install -Dm644 -t "$pkgdir/usr/lib/umami/umami" umami/*.py
+  printf '%s %s\n' "$pkgver-$pkgrel" "$_revision" > "$pkgdir/usr/lib/umami/BUILD"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/umami/LICENSE"
   install -d "$pkgdir/usr/bin"
   ln -s /usr/lib/umami/bin/umami "$pkgdir/usr/bin/umami"
   install -Dm644 system/90-umami.hook "$pkgdir/usr/share/libalpm/hooks/90-umami.hook"

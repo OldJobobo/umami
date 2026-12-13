@@ -1,6 +1,7 @@
 import calendar, contextlib, ctypes, datetime, functools, json, os, pwd, re, shlex, shutil, subprocess, time
 from pathlib import Path
-from . import ui
+from . import build, ui
+from .journal import Operation, Publication, fingerprint, sibling
 from .compose import Composer
 from .recipe import UmamiError, load
 STOCK, RECIPE, STATE, PACMAN_LOG, PROC, EXAMPLES = map(
@@ -37,26 +38,37 @@ def locked(command):
   return run
 def snapshot(why: str):
   try: result = _run(["omarchy-snapshot", "create"])
-  except OSError: return
-  if result.returncode == 0: ui.say(f"Took a snapshot before {why}: the boot menu can go back to it")
+  except OSError: return "unavailable"
+  if result.returncode == 0:
+    ui.say(f"The snapshot command completed before {why}. Check the boot menu for recovery options.")
+    return "created"
   elif result.returncode != 127:
     lines = re.sub(r"\x1b\[[0-9;]*m", "", result.stderr or result.stdout).strip().splitlines()
     ui.say(f"No snapshot before {why}" + (f": {lines[0][:200]}" if lines else ""))
+  return "unavailable" if result.returncode == 127 else "failed"
 def exchange(a: Path, b: Path) -> bool:
   try: return ctypes.CDLL(None, use_errno=True).renameat2(-100, os.fsencode(a), -100, os.fsencode(b), 2) == 0
   except (OSError, AttributeError): return False
 def _swap_dir(new: Path, target: Path):
-  if target.exists() and exchange(new, target): return shutil.rmtree(new)
-  old = target.with_name(target.name + ".old")
-  shutil.rmtree(old, ignore_errors=True)
-  if target.exists(): target.rename(old)
-  new.rename(target)
-  shutil.rmtree(old, ignore_errors=True)
+  old = sibling(target, "old")
+  if not target.exists(): return new.rename(target)
+  if old.exists() or old.is_symlink(): raise UmamiError(f"Unexpected backup at {old}. Check it before switching.")
+  if exchange(new, target): return new.rename(old)
+  target.rename(old)
+  try: new.rename(target)
+  except BaseException:
+    if not target.exists(): old.rename(target)
+    raise
 def publish(new: Path): _swap_dir(new, TREE)
+def _config(path):
+  return f'{CONF_MARKER}\nexport OMARCHY_PATH="{path}"\n' + ("" if path == STOCK else 'export OMARCHY_PATH_TYPE="flavor"\n')
+def _sudoers(path): return f'Defaults secure_path="{path}/bin:{SYSTEM_SECURE_PATH}"\n'
 def point_at(path: Path):
-  ui.write_atomic(OMARCHY_CONF, f'{CONF_MARKER}\nexport OMARCHY_PATH="{path}"\n' + ("" if path == STOCK else 'export OMARCHY_PATH_TYPE="flavor"\n'))
+  if path != STOCK:
+    ui.write_atomic(SUDOERS, _sudoers(path), 0o440, lambda p: subprocess.run(["visudo", "-cqf", p], check=True))
+  ui.write_atomic(OMARCHY_CONF, _config(path))
   if path == STOCK: SUDOERS.unlink(missing_ok=True)
-  else: ui.write_atomic(SUDOERS, f'Defaults secure_path="{path}/bin:{SYSTEM_SECURE_PATH}"\n', 0o440, lambda p: subprocess.run(["visudo", "-cqf", p], check=True))
+  if configured_path() != str(path): raise UmamiError(f"Could not verify {OMARCHY_CONF} after selecting {path}.")
 def configured_path() -> str:
   found = ""
   for line in OMARCHY_CONF.read_text().splitlines() if OMARCHY_CONF.is_file() else ():
@@ -73,7 +85,7 @@ def package_version() -> str: return next((out.stdout.strip() for name in ("omar
 def update_notice(report: dict) -> tuple:
   name, ver, count = report["flavor"], report.get("package") or "the new Omarchy", len(report["transforms"])
   off = [t for t in report["transforms"] if t["status"] != "applied"]
-  tail = "Omarchy runs stock after the next reboot. See: umami status"
+  tail = "Omarchy runs stock after the next reboot. See: umami status" if report.get("fallback", True) else "Check the boot target with umami status."
   if report.get("error"):
     return (f"Flavor {name} could not be reapplied", f"Composing it onto {ver} stopped: {report['error']}. {tail}", "critical")
   if report["status"] == "failed":
@@ -85,15 +97,16 @@ def update_notice(report: dict) -> tuple:
   return (f"Flavor {name} reapplied", f"All {count} changes applied to {ver}.", "normal")
 def notify_sessions(title: str, body: str, urgency: str = "normal"):
   for entry in sorted(Path("/run/user").iterdir()) if Path("/run/user").is_dir() else ():
-    if not entry.name.isdigit() or (uid := int(entry.name)) < 1000 or not (entry / "bus").exists(): continue
     with contextlib.suppress(KeyError, OSError, subprocess.TimeoutExpired):
+      if not entry.name.isdigit() or (uid := int(entry.name)) < 1000 or not (entry / "bus").exists(): continue
       env = {**_user_env(uid), "DBUS_SESSION_BUS_ADDRESS": f"unix:path={entry}/bus"}
       _run_as(pwd.getpwuid(uid).pw_name, env, ["omarchy-notification-send", "--app-name", "umami", "-u", urgency, title, body], timeout=10)
 def _compose(recipe=None) -> tuple[dict, Path]:
   STATE.mkdir(parents=True, exist_ok=True)
   new, old = STATE / "tree.new", STATE / "tree.old"
   if old.exists() and not TREE.exists(): old.rename(TREE)
-  for leftover in (new, old): shutil.rmtree(leftover, ignore_errors=True)
+  if old.exists(): raise UmamiError(f"Unexpected backup at {old}. Check it before recomposing.")
+  if new.exists(): shutil.rmtree(new)
   try: report = Composer(recipe or load(RECIPE), STOCK, new).run()
   except Exception as error:
     name = recipe.name if recipe else ""
@@ -102,32 +115,108 @@ def _compose(recipe=None) -> tuple[dict, Path]:
     report = {"flavor": name or "?", "status": "failed", "error": f"{type(error).__name__}: {error}"[:500], "blocking": [],
               "transforms": [], "code": [], "builtin": [], "source": str(STOCK), "composed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
   return {**report, "package": package_version()}, new
-def _finish_tree(new: Path):
+def _base():
+  return {"package": package_version(), "source_sha256": fingerprint(STOCK, follow=True) if STOCK.is_dir() else ""}
+def _publication(action):
+  folders, files = {"tree": TREE}, {"report": REPORT}
+  if action == "flavor":
+    folders["recipe"] = RECIPE.parent
+    files.update(config=OMARCHY_CONF, sudoers=SUDOERS, removed=REMOVED)
+  return Publication(STATE, folders, files)
+def _is_safe_directory():
+  return str(TREE) in _run(["git", "config", "--system", "--get-all", "safe.directory"]).stdout.splitlines()
+def _undo_publication(operation, publication):
+  data = publication.rollback(operation)
+  if data.get("added_safe_directory") and _is_safe_directory():
+    result = _run(["git", "config", "--system", "--fixed-value", "--unset-all", "safe.directory", str(TREE)])
+    if result.returncode and _is_safe_directory(): raise UmamiError(f"Could not remove the Git safe.directory entry for {TREE}.")
+  publication.discard()
+  operation.save(rolled_back=True, published=False)
+def _publish(operation, report, new, staged=None):
+  report.update(recipe=str(RECIPE), operation_id=operation.id, build=operation.data["build"], recipe_sha256=operation.data["recipe_sha256"])
+  _write_report(report, new / ".flavor/report.json")
   subprocess.run(["git", "init", "-q", str(new)], check=True)
   (new / ".git/info/exclude").write_text("*\n")
-  publish(new)
-@locked
-def recompose(hook: bool = False) -> int:
+  publication = _publication(operation.data["action"])
+  expected = {"report": [json.dumps(report, indent=2) + "\n", 0o644]}
+  if staged: expected.update(config=[_config(TREE), 0o644], sudoers=[_sudoers(TREE), 0o440], removed=None)
+  operation.begin("publish")
+  publication.prepare(operation, expected, added_safe_directory=bool(staged and not _is_safe_directory()))
+  try:
+    if staged: _swap_dir(staged, RECIPE.parent)
+    publish(new)
+    if staged:
+      enable(quiet=True)
+      if configured_path() != str(TREE) or SUDOERS.read_text() != _sudoers(TREE): raise UmamiError("Could not verify the boot configuration.")
+    if fingerprint(RECIPE.parent) != operation.data["recipe_sha256"]: raise UmamiError("The installed recipe changed during publication.")
+    if (TREE / ".flavor/recipe.toml").read_bytes() != RECIPE.read_bytes(): raise UmamiError("Published recipe does not match the installed recipe.")
+    if ui.read_ledger(TREE / ".flavor/report.json", {}) != report: raise UmamiError("Published report does not match the staged report.")
+    _write_report(report, REPORT)
+    if ui.read_ledger(REPORT, {}) != report: raise UmamiError("Could not verify the active report.")
+    operation.done(published=True)
+  except BaseException as error:
+    try: _undo_publication(operation, publication)
+    except Exception as recovery:
+      raise UmamiError(f"{error}. Could not restore the previous publication: {recovery}. Run sudo umami repair --dry-run.") from error
+    raise
+  publication.discard()
+  (STATE / "pending-update").unlink(missing_ok=True)
+def _notify_update(report):
+  try: notify_sessions(*update_notice(report))
+  except Exception as error: ui.error(f"Could not send a desktop notification: {error}")
+def _failure(report, error):
+  return {**report, "status": "failed", "error": f"{type(error).__name__}: {error}"[:500]}
+def _fallback(operation, report, hook):
+  if not (STATE / "recovery.json").exists(): shutil.rmtree(sibling(TREE, "new"), ignore_errors=True)
+  try:
+    if configured_path() == str(TREE): point_at(STOCK)
+    stock = configured_path() == str(STOCK)
+  except Exception as error:
+    stock = False
+    report = _failure(report, UmamiError(f"{report.get('error') or 'Composition failed'}. Stock fallback failed: {error}"))
+  report["fallback"] = stock
+  message = report.get("error") or "Required changes could not apply: " + ", ".join(report.get("blocking", []))
+  operation.fail(message, report=report, fallback=stock)
+  print(ui.one_line(report))
+  ui.say("umami: The current session keeps its files. " + ("Omarchy will run stock on the next boot." if stock else "Check the boot target with umami status."))
+  if hook: _notify_update(report)
+  return 0 if hook else 2
+def _recompose(hook):
   if not RECIPE.is_file():
     if not hook: raise UmamiError(f"no flavor picked yet ({RECIPE} is missing). Pick one with: sudo umami flavor zen")
     clean_removed_tree()
     return 0
-  report, new = _compose()
-  _write_report(report, REPORT)
+  op = Operation.start(STATE, "recompose", "?", build.identity(), hook=hook)
+  report = {"flavor": "?", "transforms": [], "blocking": []}
+  try:
+    op.done(base=_base(), recipe_sha256=fingerprint(RECIPE.parent))
+    op.begin("compose")
+    report, new = _compose()
+    op.data["flavor"] = report["flavor"]
+    if report["status"] != "failed":
+      op.done()
+      if _base() != op.data["base"]: raise UmamiError("Omarchy changed during composition. Recompose again.")
+      _publish(op, report, new)
+  except Exception as error: report = _failure(report, error)
+  if report["status"] == "failed": return _fallback(op, report, hook)
+  op.finish()
   print(ui.one_line(report))
-  if hook: notify_sessions(*update_notice(report))
-  if report["status"] == "failed":
-    shutil.rmtree(new, ignore_errors=True)
-    if configured_path() == str(TREE): point_at(STOCK)
-    print("umami: this session keeps running as it is; after the next reboot Omarchy runs stock.\n"
-          "umami: fix the recipe (umami status shows why), then: sudo umami flavor <name>")
-    return 0 if hook else 2
-  _finish_tree(new)
+  if hook: _notify_update(report)
   return 0
+def recompose(hook: bool = False) -> int:
+  require_root()
+  if not hook:
+    with state_lock(): return _recompose(False)
+  try:
+    with ui.file_lock(STATE / ".lock", _held, "", wait=False): return _recompose(True)
+  except Exception as error:
+    with contextlib.suppress(OSError): ui.write_atomic(STATE / "pending-update", str(error) + "\n")
+    ui.error(f"Update pending. Run sudo umami recompose after the current operation. {error}")
+    return 0
 @locked
 def enable(quiet: bool = False) -> int:
   if not TREE.is_dir(): raise UmamiError("there is no composed flavor yet. Pick one with: sudo umami flavor <name>")
-  if str(TREE) not in _run(["git", "config", "--system", "--get-all", "safe.directory"]).stdout.split():
+  if not _is_safe_directory():
     subprocess.run(["git", "config", "--system", "--add", "safe.directory", str(TREE)], check=True)
   point_at(TREE)
   REMOVED.unlink(missing_ok=True)
@@ -141,8 +230,17 @@ def own_flavors() -> Path | None:
   name = os.environ.get("SUDO_USER") or os.environ.get("USER")
   try: return Path(pwd.getpwnam(name).pw_dir) / ".config/umami/flavors" if name else None
   except KeyError: return None
-def find_flavor(flavor: str, dirs: list[Path]) -> Path:
-  if found := next((c for c in (Path(flavor), *(d / flavor for d in dirs)) if (c / "recipe.toml").is_file()), None): return found
+def flavor_dirs() -> list[Path]:
+  bundled = Path(__file__).resolve().parent.parent / "examples"
+  return list(dict.fromkeys(d for d in (own_flavors(), bundled if bundled.is_dir() else EXAMPLES) if d))
+def find_flavor(flavor: str, dirs: list[Path] | None = None) -> Path:
+  dirs = flavor_dirs() if dirs is None else dirs
+  if "/" in flavor or flavor in (".", "..", "recipe.toml"):
+    candidate = Path(flavor).resolve()
+    if candidate.is_file() and candidate.name == "recipe.toml": return candidate.parent
+    if (candidate / "recipe.toml").is_file(): return candidate
+    raise UmamiError(f"No recipe.toml at {flavor}")
+  if found := next((d / flavor for d in dirs if (d / flavor / "recipe.toml").is_file()), None): return found
   names = sorted({p.name for d in dirs if d.is_dir() for p in d.iterdir() if (p / "recipe.toml").is_file()})
   raise UmamiError(f"no flavor {flavor!r}" + (f". Try: {', '.join(names)}" if names else ""))
 def _stage_recipe_dir(source: Path, staged: Path):
@@ -156,6 +254,7 @@ def _stage_recipe_dir(source: Path, staged: Path):
     os.chown(dst_dir, 0, 0)
     dst_dir.chmod(0o755)
     for item in sorted(src_dir.iterdir()):
+      if item.name == ".git": continue
       src, dst = item, dst_dir / item.name
       if src.is_symlink() and not (src := src.resolve()).is_relative_to(root):
         raise UmamiError(f"recipe symlink {item.name} escapes {source}")
@@ -173,38 +272,75 @@ def _stage_recipe_dir(source: Path, staged: Path):
   except BaseException:
     shutil.rmtree(staged, ignore_errors=True)
     raise
+def _refresh_session(op):
+  session = hypr_session()
+  if session:
+    name, uid, signature = session
+    env = _user_env(uid)
+    if f"OMARCHY_PATH={TREE}" in _run_as(name, env, ["systemctl", "--user", "show-environment"]).stdout.splitlines():
+      result = _run_as(name, {**env, "HYPRLAND_INSTANCE_SIGNATURE": signature},
+                       ["hyprctl", "dispatch", f"hl.dsp.exec_cmd([[{SELF} refresh --operation {op.id}]])"])
+      if result.returncode != 0 or result.stdout.strip() != "ok": raise UmamiError("The live refresh request failed. Run umami refresh in your session.")
+      return "requested"
+  return "next_login"
+def _activate_host(op, recipe, assume_yes=False):
+  if op.data["steps"].get("system") != "ok":
+    op.begin("system")
+    for line in apply_system(recipe.system): print(ui.tint_action(line))
+    if note := channel_note(recipe.system): print(ui.tint_action(note))
+    op.done()
+  if op.data["steps"].get("drops") != "ok":
+    op.begin("drops")
+    drop_stock(recipe.drops, recipe.name, assume_yes)
+    op.done()
+  op.begin("session")
+  session = _refresh_session(op)
+  op.finish(session=session)
+  ui.say(f"Refresh requested for {recipe.name}. Check umami status for the result." if session == "requested" else f"Reboot to run {recipe.name}.")
+def _reject_recipe(op, report):
+  op.fail(report.get("error") or "Required changes could not apply: " + ", ".join(report["blocking"]), report=report)
+  print(ui.one_line(report))
+  return 2
 @locked
 def flavor(flavor: str, assume_yes: bool = False) -> int:
-  source, current = find_flavor(flavor, [d for d in (own_flavors(), EXAMPLES) if d]), configured_path()
+  source, current = find_flavor(flavor), configured_path()
   if current not in (str(STOCK), str(TREE)): raise UmamiError(f"Omarchy is dev-linked to {current}. Run omarchy dev unlink first.")
-  staged, swapped = RECIPE.parent.with_name(RECIPE.parent.name + ".new"), False
-  _stage_recipe_dir(source, staged)
+  staged = sibling(RECIPE.parent, "new")
+  op = Operation.start(STATE, "flavor", source.name, build.identity(), source=str(source.resolve()))
   try:
+    _stage_recipe_dir(source, staged)
     recipe = load(staged / "recipe.toml")
     _check_static_system(recipe.system)
+    op.done(flavor=recipe.name, recipe_sha256=fingerprint(staged), base=_base())
     ui.say(f"Flavor {recipe.name}, " + ("runs code, trusted like a package" if recipe.code else "declarative: nothing in it runs as written"))
-    snapshot(f"flavor {recipe.name}")
+    op.begin("compose")
+    report, new = _compose(recipe)
+    if report["status"] == "failed": return _reject_recipe(op, report)
+    op.done()
+    if fingerprint(staged) != op.data["recipe_sha256"] or _base() != op.data["base"]: raise UmamiError("Inputs changed during preview. Retry the switch.")
+    op.begin("packages")
+    op.save(snapshot=snapshot(f"flavor {recipe.name}") or "unknown")
     install_packages(recipe.packages, recipe.name)
     check_units(recipe.system)
-    live = s if (s := hypr_session()) and f"OMARCHY_PATH={TREE}" in _run_as(s[0], _user_env(s[1]), ["systemctl", "--user", "show-environment"]).stdout.splitlines() else None
-    report, new = _compose(recipe)
-    if report["status"] == "failed":
-      shutil.rmtree(new, ignore_errors=True)
-      if not RECIPE.is_file(): _write_report(report, REPORT)
-      return print(ui.one_line(report)) or 2
-    _swap_dir(staged, RECIPE.parent)
-    swapped, report["recipe"] = True, str(RECIPE)
-    _write_report(report, new / ".flavor/report.json", REPORT)
+    op.done()
+    if fingerprint(staged) != op.data["recipe_sha256"]: raise UmamiError("Staged recipe changed. Retry the switch.")
+    if (base := _base()) != op.data["base"]:
+      op.begin("revalidate", base=base)
+      report, new = _compose(recipe)
+      if report["status"] == "failed": return _reject_recipe(op, report)
+      if _base() != base: raise UmamiError("Omarchy changed again during composition. Retry the switch.")
+      op.done()
+    _publish(op, report, new, staged)
     print(ui.one_line(report))
-    _finish_tree(new)
-    enable(quiet=True)
-    for line in [*apply_system(recipe.system), *([note] if (note := channel_note(recipe.system)) else [])]: print(ui.tint_action(line))
-    drop_stock(recipe.drops, recipe.name, assume_yes)
-    reloaded = bool(live and "ok" in _run_as(live[0], {**_user_env(live[1]), "HYPRLAND_INSTANCE_SIGNATURE": live[2]},
-                                              ["hyprctl", "dispatch", f"hl.dsp.exec_cmd([[{SELF} refresh]])"]).stdout)
-    return ui.say(f"{recipe.name} is running. Hyprland and the shell are reloading." if reloaded else f"Reboot to run {recipe.name}.") or 0
+    _activate_host(op, recipe, assume_yes)
+    return 0
+  except BaseException as error:
+    op.fail(error)
+    if isinstance(error, (OSError, subprocess.SubprocessError)): raise UmamiError(f"{op.data['phase']} failed: {error}") from error
+    raise
   finally:
-    if not swapped: shutil.rmtree(staged, ignore_errors=True)
+    if not (STATE / "recovery.json").exists():
+      for path in (staged, sibling(TREE, "new")): shutil.rmtree(path, ignore_errors=True)
 def _pacman_q(flag: str, name: str) -> bool: return _run(["pacman", flag, "--", name]).returncode == 0
 def _pacman_field(flag: str, name: str, field: str, utc: bool = False) -> str:
   env = {**os.environ, "LC_ALL": "C", **({"TZ": "UTC"} if utc else {})}
@@ -458,7 +594,7 @@ def boot_id() -> str:
 def _untrack_tree():
   if TREE.exists():
     shutil.rmtree(TREE)
-    _run(["git", "config", "--system", "--unset-all", "safe.directory", str(TREE)])
+    _run(["git", "config", "--system", "--fixed-value", "--unset-all", "safe.directory", str(TREE)])
   REMOVED.unlink(missing_ok=True)
 def clean_removed_tree():
   if not (REMOVED.is_file() and TREE.exists()) or REMOVED.read_text().strip() == boot_id(): return False
@@ -499,35 +635,52 @@ def drop_packages(assume_yes: bool):
     lines = [f"Packages the flavor installed: {', '.join(names)}", *([f"With them, packages only they needed: {', '.join(extra)}"] if extra else [])]
     if not _confirm_drop(names, lines, "Kept them. Remove them later with: sudo umami remove", assume_yes): return
   save_packages({name: entry for name, entry in record.items() if name in installed - drop})
+def _remove_host(op, assume_yes):
+  op.begin("system")
+  for line in apply_system({}): print(ui.tint_action(line))
+  op.done()
+  op.begin("stock")
+  linked = (current := configured_path()) not in (str(STOCK), str(TREE))
+  if linked: ui.say(f"Omarchy is dev-linked to {current}. That stays as it is.")
+  else: point_at(STOCK)
+  if RECIPE.parent.exists(): shutil.rmtree(RECIPE.parent)
+  REPORT.unlink(missing_ok=True)
+  if TREE.exists() and tree_in_use():
+    ui.write_atomic(REMOVED, boot_id() + "\n")
+    ui.say("A session still runs the flavor. Reboot to return to stock Omarchy. Its files go at the next update or sudo umami remove.")
+  else: _untrack_tree()
+  op.done()
+  op.begin("user")
+  session = hypr_session()
+  if session:
+    result = _run_as(session[0], session_env(session[0], session[1]), [SELF, "user-sync", "--remove", "--all", "--operation", op.id], capture=False)
+    if result.returncode: raise UmamiError("User cleanup failed. Run umami user-sync --remove, then sudo umami remove.")
+  ui.say(("Everyone else" if session else "Each user") + " gets their theme, bar and settings back at their next login.")
+  op.done(session="requested" if session else "next_login")
+  op.begin("packages")
+  if not reinstall(sorted(dropped_packages())): raise UmamiError("Restoring packages failed. Run sudo umami remove again.")
+  save_dropped({})
+  drop_packages(assume_yes)
+  op.finish()
+  ui.say("Omarchy runs stock from the next boot." if not linked else "Flavor removed.")
 @locked
 def remove(assume_yes: bool = False) -> int:
   cleaned = clean_removed_tree()
   try: name = load(RECIPE).name if RECIPE.is_file() else ""
   except UmamiError: name = ui.read_json(REPORT, {}).get("flavor") or "the flavor"
-  if not (name or installed_packages() or SYSTEM.is_file() or DROPPED.is_file() or (TREE.exists() and not REMOVED.is_file())):
+  last = ui.read_ledger(STATE / "activation.json", {})
+  pending = last.get("action") == "remove" and last.get("status") in ("failed", "running")
+  if not (name or pending or installed_packages() or SYSTEM.is_file() or DROPPED.is_file() or (TREE.exists() and not REMOVED.is_file())):
     if cleaned: return ui.say("Deleted the removed flavor's files.") or 0
     raise UmamiError("no flavor is installed.")
-  if name: ui.say(f"Removing flavor {name}.")
-  snapshot("removing the flavor")
-  if session := hypr_session():
-    _run_as(session[0], session_env(session[0], session[1]), [SELF, "user-sync", "--remove", "--all", *(["--yes"] if assume_yes else [])], capture=False)
-  ui.say(("Everyone else" if session else "Each user") + " gets their theme, bar and settings back at their next login.")
-  for line in apply_system({}): print(ui.tint_action(line))
-  if reinstall(sorted(dropped_packages())): save_dropped({})
-  pkg_error = None
-  try: drop_packages(assume_yes)
-  except UmamiError as err: pkg_error = err
-  linked = (current := configured_path()) not in (str(STOCK), str(TREE))
-  ui.say(f"Omarchy is dev-linked to {current}; that stays as it is.") if linked else point_at(STOCK)
-  if RECIPE.parent.exists(): shutil.rmtree(RECIPE.parent)
-  REPORT.unlink(missing_ok=True)
-  if TREE.exists() and tree_in_use():
-    ui.write_atomic(REMOVED, boot_id() + "\n")
-    ui.say("A session still runs the flavor. Reboot to return to stock Omarchy.\nAfter the reboot, its files go at the next Omarchy update, or now with: sudo umami remove")
-  else:
-    _untrack_tree()
-    if not pkg_error: ui.say("Omarchy runs stock from the next boot." if name and not linked else "Done.")
-  if pkg_error: raise pkg_error
+  op = Operation.start(STATE, "remove", name or last.get("flavor", ""), build.identity())
+  try:
+    if name: ui.say(f"Removing flavor {name}.")
+    op.done(snapshot=snapshot("removing the flavor") or "unknown")
+    _remove_host(op, assume_yes)
+  except BaseException as error:
+    op.fail(error)
+    raise
   return 0
 def status(as_json: bool = False) -> int:
   configured, session = configured_path(), os.environ.get("OMARCHY_PATH", "")

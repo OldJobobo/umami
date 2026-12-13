@@ -643,6 +643,8 @@ class TreeSwapTest(unittest.TestCase):
     self.system = system
     self.patches = [mock.patch.object(system, "STATE", root), mock.patch.object(system, "TREE", root / "tree"),
                     mock.patch.object(system, "RECIPE", root / "recipe.toml"), mock.patch.object(system, "REPORT", root / "report.json"),
+                    mock.patch.object(system, "notify_sessions"), mock.patch.object(system, "OMARCHY_CONF", root / "omarchy.conf"),
+                    mock.patch.object(system, "SUDOERS", root / "sudoers"), mock.patch.object(system, "STOCK", root / "stock"),
                     mock.patch.object(system, "require_root", lambda: None), mock.patch.object(system, "package_version", lambda: "")]
     for patch in self.patches:
       patch.start()
@@ -666,7 +668,7 @@ class TreeSwapTest(unittest.TestCase):
     (self.root / "tree.old").mkdir()
     (self.root / "recipe.toml").write_text('[flavor]\nname = "t"\n')
     with mock.patch.object(self.system, "Composer", side_effect=OSError("boom")), \
-         mock.patch.object(self.system, "point_at") as pointed, contextlib.redirect_stdout(io.StringIO()):
+         mock.patch.object(self.system, "point_at"), contextlib.redirect_stdout(io.StringIO()):
       self.system.recompose(hook=True)
     self.assertTrue((self.root / "tree").is_dir())
 
@@ -677,7 +679,8 @@ class TreeSwapTest(unittest.TestCase):
          mock.patch.object(self.system, "point_at") as pointed, contextlib.redirect_stdout(io.StringIO()):
       self.assertEqual(self.system.recompose(hook=True), 0)
     pointed.assert_called_once_with(self.system.STOCK)
-    self.assertIn("KeyError", json.loads((self.root / "report.json").read_text())["error"])
+    self.assertFalse(self.system.REPORT.exists())
+    self.assertIn("KeyError", json.loads((self.root / "operation.json").read_text())["error"])
 
 
 class SystemTest(unittest.TestCase):
@@ -1494,6 +1497,8 @@ class SystemLifecycleTest(unittest.TestCase):
     write(self.stock / "default/hypr/omarchy.lua", 'require("default.hypr.software-rendering")\n')
     self.patches = [
         mock.patch.object(system, "STATE", self.state),
+        mock.patch.dict(os.environ, {"GIT_CONFIG_SYSTEM": str(self.root / "gitconfig")}),
+        mock.patch.object(system, "notify_sessions"),
         mock.patch.object(system, "TREE", self.state / "tree"),
         mock.patch.object(system, "REPORT", self.state / "report.json"),
         mock.patch.object(system, "PACKAGES", self.state / "packages.json"),
@@ -1515,6 +1520,136 @@ class SystemLifecycleTest(unittest.TestCase):
     for patch in self.patches:
       patch.stop()
     self.tmp.cleanup()
+
+  def attempts(self):
+    return json.loads((self.state / "operation.json").read_text())
+
+  def prepare_old(self):
+    write(self.system.RECIPE, '[flavor]\nname = "old"\n')
+    write(self.system.TREE / "marker", "keep\n")
+    write(self.system.REPORT, json.dumps({"flavor": "old", "status": "ok"}))
+    write(self.conf, f'export OMARCHY_PATH="{self.system.TREE}"\n')
+    write(self.sudoers, "previous\n")
+    recipe_dir = self.root / "incoming"
+    write(recipe_dir / "recipe.toml", '[flavor]\nname = "next"\n')
+    return str(recipe_dir)
+
+  def assert_old(self):
+    self.assertEqual(load(self.system.RECIPE).name, "old")
+    self.assertEqual((self.system.TREE / "marker").read_text(), "keep\n")
+    self.assertEqual(json.loads(self.system.REPORT.read_text())["flavor"], "old")
+
+  @contextlib.contextmanager
+  def sandbox_switch(self):
+    with mock.patch("os.chown"), mock.patch.object(self.system, "snapshot", return_value="created"), \
+         mock.patch.object(self.system, "hypr_session", return_value=None), mock.patch.object(self.system, "install_packages"), \
+         mock.patch.object(self.system, "apply_system", return_value=[]), mock.patch.object(self.system, "drop_stock"), \
+         contextlib.redirect_stdout(io.StringIO()):
+      yield
+
+  def test_preflight_blocks_package_and_snapshot_side_effects(self):
+    incoming = self.prepare_old()
+    with (Path(incoming) / "recipe.toml").open("a") as out:
+      out.write('code=true\n[[package]]\nname="extra"\n[[transform]]\ntype="file.remove"\nid="required"\npath="absent"\nrequired=true\n')
+    with self.sandbox_switch():
+      self.assertEqual(self.system.flavor(incoming), 2)
+      self.system.snapshot.assert_not_called()
+      self.system.install_packages.assert_not_called()
+    self.assert_old()
+    self.assertEqual(self.attempts()["report"]["blocking"], ["required"])
+
+  def test_publication_failure_rolls_back_the_recipe_tree_and_report(self):
+    incoming = self.prepare_old()
+    publish = self.system.publish
+    def crash(new):
+      publish(new)
+      raise OSError("power cut")
+    with self.sandbox_switch(), mock.patch.object(self.system, "publish", crash):
+      with self.assertRaisesRegex(UmamiError, "power cut"): self.system.flavor(incoming)
+    self.assert_old()
+    self.assertTrue(self.attempts()["rolled_back"])
+    self.assertFalse((self.state / "recovery.json").exists())
+    self.assertEqual(self.sudoers.read_text(), "previous\n")
+
+  def test_enable_failure_restores_the_previous_config_even_without_exchange(self):
+    incoming = self.prepare_old()
+    conf = self.conf.read_bytes()
+    real = self.system.enable
+    def crash(**kw):
+      real(**kw)
+      raise OSError("enable interrupted")
+    with self.sandbox_switch(), mock.patch.object(self.system, "enable", crash), mock.patch.object(self.system, "exchange", return_value=False):
+      with self.assertRaisesRegex(UmamiError, "interrupted"): self.system.flavor(incoming)
+    self.assert_old()
+    self.assertEqual(self.conf.read_bytes(), conf)
+    self.assertEqual(self.sudoers.read_text(), "previous\n")
+    self.assertFalse(self.system._is_safe_directory())
+
+  def test_switch_rechecks_the_base_and_publishes_one_verified_identity(self):
+    incoming = self.prepare_old()
+    with self.sandbox_switch():
+      self.system.install_packages.side_effect = lambda *_: (self.stock / "version").write_text("4.6.1")
+      self.assertEqual(self.system.flavor(incoming), 0)
+      self.system.apply_system.assert_called_once()
+    op = self.attempts()
+    self.assertEqual(op["steps"]["revalidate"], "ok")
+    self.assertEqual(op["status"], "ok")
+    self.assertEqual(op["snapshot"], "created")
+    self.assertEqual(op["session"], "next_login")
+    report = json.loads(self.system.REPORT.read_text())
+    self.assertEqual(report, json.loads((self.system.TREE / ".flavor/report.json").read_text()))
+    self.assertEqual(report["operation_id"], op["id"])
+    self.assertEqual(report["source_version"], "4.6.1")
+    self.assertEqual(report["recipe"], str(self.system.RECIPE))
+    self.assertFalse((self.state / "tree.old").exists())
+    self.assertFalse((self.state / "recovery.json").exists())
+
+  def test_hook_preserves_active_report_and_falls_back_before_notification(self):
+    self.prepare_old()
+    events = []
+    def notify(title, body, urgency):
+      events.append((title, urgency, self.system.configured_path()))
+      raise PermissionError("notification unavailable")
+    self.system.notify_sessions.side_effect = notify
+    with mock.patch.object(self.system, "publish", side_effect=OSError("publication failed")), \
+         contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+      self.assertEqual(self.system.recompose(hook=True), 0)
+    self.assert_old()
+    self.assertEqual(events, [("Flavor old could not be reapplied", "critical", str(self.stock))])
+    self.assertEqual(self.attempts()["status"], "failed")
+    self.assertIn("publication failed", self.attempts()["error"])
+
+  def test_hook_success_notification_observes_the_new_tree_and_report(self):
+    self.prepare_old()
+    notified = []
+    def notify(*args):
+      notified.append((self.system.REPORT.read_bytes(), (self.system.TREE / ".flavor/report.json").read_bytes(), self.attempts()["status"]))
+    self.system.notify_sessions.side_effect = notify
+    self.assertEqual(self.system.recompose(hook=True), 0)
+    report = self.system.REPORT.read_bytes()
+    self.assertEqual(notified, [(report, report, "ok")])
+    self.assertEqual(json.loads(report)["package"], "omarchy 4.5.0-1")
+
+  def test_hook_does_not_wait_for_an_enclosing_package_transaction(self):
+    import fcntl
+    self.prepare_old()
+    with (self.state / ".lock").open("w") as lock, contextlib.redirect_stderr(io.StringIO()):
+      fcntl.flock(lock, fcntl.LOCK_EX)
+      self.assertEqual(self.system.recompose(hook=True), 0)
+    self.assertTrue((self.state / "pending-update").exists())
+    self.assert_old()
+
+  def test_independent_config_edit_stops_rollback_without_overwriting_it(self):
+    incoming = self.prepare_old()
+    def changed(**kw):
+      self.conf.write_text("manual edit\n")
+      raise OSError("busy")
+    with self.sandbox_switch(), mock.patch.object(self.system, "enable", changed):
+      with self.assertRaisesRegex(UmamiError, "changed independently"): self.system.flavor(incoming)
+    self.assertEqual(self.conf.read_text(), "manual edit\n")
+    self.assertTrue((self.state / "recovery.json").exists())
+    self.assertTrue((self.state / "tree.old/marker").is_file())
+    with self.assertRaisesRegex(UmamiError, "repair"): self.system.flavor(incoming)
 
   def test_flavor_rejects_symlink_escaping_recipe_directory(self):
     outside = self.root / "secret.txt"
@@ -1571,6 +1706,26 @@ class SystemLifecycleTest(unittest.TestCase):
       self.assertEqual(self.system.disable(), 0)
     self.assertEqual(entered, [True])
     self.assertEqual(self.system.configured_path(), str(self.stock))
+
+  def test_package_consent_never_authorizes_plugin_removal_and_failed_cleanup_is_recorded(self):
+    self.prepare_old()
+    with self.sandbox_switch(), mock.patch.object(self.system, "drop_packages") as drop, \
+         mock.patch.object(self.system, "session_env", return_value={}), mock.patch.object(self.system, "_run_as") as run:
+      self.system.hypr_session.return_value = ("tester", 1234, "fixture")
+      run.return_value = subprocess.CompletedProcess([], 1)
+      with self.assertRaisesRegex(UmamiError, "User cleanup failed"): self.system.remove(assume_yes=True)
+      cmd = run.call_args.args[2]
+      self.assertNotIn("--yes", cmd)
+      self.assertIn("--remove", cmd)
+      self.assertEqual(cmd[-1], self.attempts()["id"])
+      self.assertEqual(self.attempts()["phase"], "user")
+      self.assertEqual(self.attempts()["status"], "failed")
+      drop.assert_not_called()
+      self.assertEqual(self.system.configured_path(), str(self.stock))
+      run.return_value = subprocess.CompletedProcess([], 0)
+      self.assertEqual(self.system.remove(assume_yes=True), 0)
+      drop.assert_called_once_with(True)
+      self.assertEqual(self.attempts()["status"], "ok")
 
   def test_remove_resets_conf_and_cleans_metadata_even_if_drop_packages_fails(self):
     write(self.system.RECIPE, '[flavor]\nname = "old"\n')

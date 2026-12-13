@@ -79,9 +79,13 @@ def cmd_compose(args) -> int:
     ui.say(f"Composed into {args.out}")
   return 2 if report["status"] == "failed" else 0
 def _run_user_sync(args) -> int:
-  if args.login: return user.login()
-  if args.remove: return user.remove(interactive=args.review, assume_yes=args.yes, dry_run=args.dry_run, everything=args.all)
-  return user.sync(args.recipe, dry_run=args.dry_run, interactive=args.review, assume_yes=args.yes)
+  if args.login:
+    if args.dry_run or args.json: raise UmamiError("Use user-sync --remove --dry-run to preview cleanup.")
+    return user.login()
+  if args.json and args.review: raise UmamiError("Run user-sync --review separately from --json.")
+  opts = dict(interactive=args.review, assume_yes=args.yes, dry_run=args.dry_run, as_json=args.json, operation=args.operation)
+  if args.remove: return user.remove(everything=args.all, **opts)
+  return user.sync(args.recipe, **opts)
 def main(argv=None) -> int:
   epilog = ("Examples:\n  umami status\n  umami plan examples/zen/recipe.toml\n  sudo umami flavor zen\n\n"
             "Pass --json to plan, compose, or status for structured output.")
@@ -108,11 +112,12 @@ def main(argv=None) -> int:
       ("disable", "[root] point Omarchy back to stock (next boot)", lambda _: system.disable(), ()),
       ("user-sync", "sync flavor plugins, defaults, and locks for your user", _run_user_sync,
        ((("--recipe",), {"default": str(user.TREE_RECIPE), "help": "recipe to read (default: composed tree's copy)"}),
-        flag("--dry-run", help="preview changes without applying them"), flag("--yes", help="accept pending plugins/suites without asking"),
+        flag("--dry-run", help="preview changes without applying them"), flag("--yes", help="approve new plugins and suites, or confirm their removal with --remove"),
+        flag("--json", help=JSON_HELP), (("--operation",), {"help": argparse.SUPPRESS}),
         flag("--review", help="prompt for undecided plugins and suites"),
         flag("--remove", help="restore user defaults/bar and prompt to remove flavor plugins"),
         flag("--all", help=argparse.SUPPRESS), flag("--login", help=argparse.SUPPRESS))),
-      ("refresh", "reload Hyprland and omarchy-shell after a live flavor switch", lambda _: user.refresh(), ()),
+      ("refresh", "reload Hyprland and omarchy-shell after a live flavor switch", lambda args: user.refresh(args.operation), ((("--operation",), {"help": argparse.SUPPRESS}),)),
       ("compose", "compose a recipe directly into an output directory", cmd_compose,
        (*common, (("--out",), {"required": True, "help": "destination directory for the composed tree"}))),
       ("system-sync", None, lambda _: system.system_sync(), ()),

@@ -2,6 +2,7 @@ import contextlib, functools, hashlib, inspect, json, os, shutil, subprocess, sy
 from pathlib import Path
 from . import tiers, ui
 from .actions import Actions
+from .journal import now
 from .recipe import UmamiError, load
 TREE, INSTALLED_RECIPE = Path("/var/lib/umami/tree"), Path("/etc/umami/recipe.toml")
 TREE_RECIPE, SELF, SUITE_PATH, SHELL_CALL_TIMEOUT = TREE / ".flavor/recipe.toml", "/usr/lib/umami/bin/umami", "/usr/bin:/usr/local/bin", "30s"
@@ -644,38 +645,77 @@ def open_review(flags: str = "--review") -> bool:
   except subprocess.TimeoutExpired: threading.Thread(target=proc.wait, daemon=True).start()
   return True
 def _review(msg: str, flags: str = "--review") -> str: return msg + ("" if open_review(flags) else f" (run {SELF} user-sync {flags})")
+def session_path(): return state_file().with_name("session.json")
+def _generation(): return ui.read_ledger(TREE_RECIPE.with_name("report.json"), {}).get("operation_id")
+def _guard(operation):
+  if operation and operation != _generation(): raise UmamiError("The active flavor changed. Run umami status before refreshing.")
+def _record(operation, scope, status, issues=()):
+  if operation:
+    if scope != "remove": _guard(operation)
+    ui.write_json(session_path(), {"operation_id": operation, "scope": scope, "status": status, "updated": now(), "issues": list(issues)}, private=True)
+def _outcome(lines, heading, scope, dry_run, operation, as_json):
+  result = lines.report()
+  if not dry_run: _record(operation, scope, **result)
+  if as_json:
+    print(json.dumps({"schema": 1, "command": "user-sync", "scope": scope, "dry_run": dry_run,
+                      "operation_id": operation, **result, "actions": [s.strip() for s in lines]}))
+  elif heading:
+    print(ui.style(heading, "bold"))
+    for line in lines: print(ui.tint_action(line))
+  return int(bool(lines.failures))
 @one_at_a_time
-def remove(interactive: bool = False, assume_yes: bool = False, dry_run: bool = False, shell_timeout: float = 60.0, everything: bool = False) -> int:
+def remove(interactive=False, assume_yes=False, dry_run=False, shell_timeout=60.0, everything=False, operation=None, as_json=False) -> int:
   current = None
   if not everything and INSTALLED_RECIPE.is_file(): current = load(INSTALLED_RECIPE)
+  if not operation and not current:
+    last = ui.read_json(session_path(), {})
+    if last.get("scope") == "remove": operation = last.get("operation_id")
   lines, state = (Actions() if interactive else restore_defaults(shell_timeout, dry_run=dry_run, keep=current.name if current else None)), load_state()
   ids = _leftovers(current or NO_FLAVOR, state)
   if dry_run: lines += tidy(NO_FLAVOR, state, ids, dry_run=True, interactive=False, assume_yes=False)
-  elif ids and not interactive and not assume_yes and not sys.stdin.isatty():
-    lines.wait("plugins", _review("please review removal", "--remove --review"))
+  elif ids and not interactive and not assume_yes and (as_json or not sys.stdin.isatty()):
+    lines.wait("plugins", "run umami user-sync --remove --review" if as_json else _review("please review removal", "--remove --review"))
   elif ids: lines += tidy(NO_FLAVOR, state, ids, dry_run=False, interactive=True, assume_yes=False, ask=(lambda *_: True) if assume_yes else ask_removal)
   heading = ("removing the flavor would" + (":" if lines else " change nothing")) if dry_run else "flavor removal"
-  print(ui.style(heading, "bold"))
-  for line in lines: print(ui.tint_action(line))
-  return int(bool(lines.failures))
+  return _outcome(lines, heading, "remove", dry_run, operation, as_json)
 def login() -> int:
   if INSTALLED_RECIPE.exists() or os.environ.get("OMARCHY_PATH", "").rstrip("/") == str(TREE): return 0
   return remove() if undo_file().exists() or defaults_file().exists() or _leftovers(NO_FLAVOR, load_state()) else 0
-def refresh() -> int:
-  reload_res, shell_res = run(["hyprctl", "reload"]), run(["omarchy-restart-shell"])
-  if reload_res.returncode != 0 or shell_res.returncode != 0:
-    _notify("Flavor switched", f"Log out and back in to finish. {(shell_res.stderr or reload_res.stderr or '').strip()[:200]}".strip())
+@one_at_a_time
+def refresh(operation=None) -> int:
+  operation = operation or _generation()
+  _record(operation, "refresh", "running")
+  def failed(reason):
+    _record(operation, "refresh", "failed", [{"action": "refresh", "reason": reason, "status": "failed"}])
+    _notify("Shell unavailable", f"{reason}. Run umami refresh when the shell is ready.")
     return 1
-  if not wait_for_shell(30):
-    _notify("Shell unavailable", "Run umami refresh when the shell is ready.")
-    return 1
-  code = sync()
+  try:
+    for cmd in (["hyprctl", "reload"], ["omarchy-restart-shell"]):
+      _guard(operation)
+      if (result := run(cmd)).returncode: return failed(_err(result, 200) or f"{cmd[0]} failed")
+    if not wait_for_shell(30): return failed("The shell did not answer")
+  except OSError as error: return failed(str(error))
+  _guard(operation)
+  code = sync(operation=operation)
   if code: _notify("User settings incomplete", "Run umami user-sync to retry.")
-  else: _notify(f"Flavor {load(TREE_RECIPE).name}", "The shell reloaded.")
+  elif ui.read_json(session_path(), {}).get("status") == "ok": _notify(f"Flavor {load(TREE_RECIPE).name}", "The shell reloaded.")
   return code
 @one_at_a_time
-def sync(recipe_path=TREE_RECIPE, dry_run=False, shell_timeout=60.0, interactive=False, assume_yes=False) -> int:
-  recipe, state = load(recipe_path), load_state()
+def sync(recipe_path=None, dry_run=False, shell_timeout=60.0, interactive=False, assume_yes=False, operation=None, as_json=False) -> int:
+  path = Path(recipe_path or TREE_RECIPE)
+  if path == TREE_RECIPE: operation = operation or _generation()
+  elif operation: raise UmamiError("Only the active recipe can confirm a switch.")
+  _guard(operation)
+  recipe, state = load(path), load_state()
+  _guard(operation)
+  if not dry_run: _record(operation, "sync", "running")
+  try: lines = _sync(recipe, state, dry_run, shell_timeout, interactive, assume_yes, operation, as_json)
+  except BaseException as error:
+    if not dry_run and operation and operation == _generation():
+      _record(operation, "sync", "failed", [{"action": "user-sync", "reason": str(error) or type(error).__name__, "status": "failed"}])
+    raise
+  return _outcome(lines, f"flavor {recipe.name}: user layer" if lines else "", "sync", dry_run, operation, as_json)
+def _sync(recipe, state, dry_run, shell_timeout, interactive, assume_yes, operation, as_json):
   lines, installed, shell_ready, deferred = Actions(), [], None, set()
   for pid, record in list(state.items()):
     if record.get("installing"):
@@ -684,7 +724,7 @@ def sync(recipe_path=TREE_RECIPE, dry_run=False, shell_timeout=60.0, interactive
         lines.fail(pid, str(error))
         deferred.add(pid)
   left = [pid for pid in _leftovers(recipe, state) if pid not in deferred]
-  if not (recipe.plugins or recipe.suites or recipe.defaults or recipe.locked or left or lines): return 0
+  if not (recipe.plugins or recipe.suites or recipe.defaults or recipe.locked or left or lines): return lines
   pending = [p for p in recipe.plugins if not state.get(p["id"]) and not ((t := plugins_dir() / p["id"]).exists() or t.is_symlink())]
   pending_suites = [s for s in recipe.suites if not state.get(f"suite:{s['id']}")]
   if not dry_run and not assume_yes:
@@ -696,11 +736,12 @@ def sync(recipe_path=TREE_RECIPE, dry_run=False, shell_timeout=60.0, interactive
       else:
         deferred.update(new_ids)
         left = []
-        lines.wait("plugin approval", _review(", ".join(sorted(d.removeprefix("suite:") for d in new_ids))))
+        lines.wait("plugin approval", "run umami user-sync --review" if as_json else _review(", ".join(sorted(d.removeprefix("suite:") for d in new_ids))))
     elif left and not interactive:
-      lines.wait("plugins", _review("review plugins from an earlier flavor"))
+      lines.wait("plugins", "run umami user-sync --review" if as_json else _review("review plugins from an earlier flavor"))
       left = []
   for suite in recipe.suites:
+    _guard(operation)
     if f"suite:{suite['id']}" in deferred: continue
     try: line, ok, shell_ready = sync_suite(recipe, suite, state, dry_run, interactive, shell_ready, shell_timeout)
     except OSError as error: lines.fail(suite["id"], str(error))
@@ -709,16 +750,18 @@ def sync(recipe_path=TREE_RECIPE, dry_run=False, shell_timeout=60.0, interactive
       else: lines.append(line)
       if ok: installed.append(suite["id"])
   for plugin in recipe.plugins:
+    _guard(operation)
     if plugin["id"] in deferred: continue
     try: shell_ready = sync_plugin(recipe, plugin, state, dry_run, shell_ready, shell_timeout, lines, installed)
     except (PluginError, OSError) as error: lines.fail(plugin["id"], str(error))
+  _guard(operation)
   lines += tidy(recipe, state, left, dry_run, interactive, assume_yes)
+  _guard(operation)
   try: lines += apply_defaults(recipe, dry_run, shell_timeout, waiting=bool(deferred or lines.failures))
   except (PluginError, OSError) as error: lines.fail("applying defaults", str(error))
   failed = lines.failures
-  body = "\n".join(ui.tint_action(line) for line in lines) if lines else ui.style("  nothing to do", "dim")
-  print(ui.style(f"flavor {recipe.name}: user layer", "bold") + "\n" + body)
+  _guard(operation)
   if (installed or failed) and not dry_run:
     msg = (f"Installed or updated: {', '.join(installed)}. " if installed else "") + (f"{failed} failed; run umami user-sync to see why." if failed else "")
     _notify(f"Flavor {recipe.name}", msg.strip())
-  return 1 if failed else 0
+  return lines

@@ -37,13 +37,14 @@ def say(message: str = ""): print(message, flush=True)
 def run(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
   return subprocess.run(cmd, capture_output=True, text=True, **kwargs)
 @contextlib.contextmanager
-def file_lock(path: Path, held: list[int], busy_msg: str):
+def file_lock(path: Path, held: list[int], busy_msg: str, wait: bool = True):
   with contextlib.ExitStack() as stack:
     if not held[0]:
       path.parent.mkdir(parents=True, exist_ok=True)
       handle = stack.enter_context(open(path, "w"))
       try: fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
       except BlockingIOError:
+        if not wait: raise
         say(busy_msg)
         fcntl.flock(handle, fcntl.LOCK_EX)
     held[0] += 1
@@ -57,15 +58,21 @@ def confirm(prompt: str) -> bool:
 def write_atomic(path: Path, text: str, mode: int = 0o644, check=None):
   path.parent.mkdir(parents=True, exist_ok=True)
   with tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=".umami-", delete=False) as tmp:
-    tmp.write(text)
-    tmp_name = tmp.name
+    try:
+      tmp.write(text)
+      tmp.flush()
+      os.fsync(tmp.fileno())
+    except BaseException:
+      Path(tmp.name).unlink(missing_ok=True)
+      raise
   try:
-    if check: check(tmp_name)
-    os.chmod(tmp_name, mode)
-    os.replace(tmp_name, path)
-  except BaseException:
-    Path(tmp_name).unlink(missing_ok=True)
-    raise
+    if check: check(tmp.name)
+    os.chmod(tmp.name, mode)
+    os.replace(tmp.name, path)
+    directory = os.open(path.parent, os.O_DIRECTORY | os.O_RDONLY)
+    try: os.fsync(directory)
+    finally: os.close(directory)
+  finally: Path(tmp.name).unlink(missing_ok=True)
 def read_json(path: Path, default=None):
   try: data = json.loads(path.read_text())
   except (OSError, ValueError): return default

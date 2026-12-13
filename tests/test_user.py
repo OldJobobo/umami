@@ -65,9 +65,12 @@ def setUpModule():
     os.environ.pop(key)
   _module["patch"] = mock.patch.object(user, "INSTALLED_RECIPE", Path(_module["home"].name) / "no-flavor.toml")
   _module["patch"].start()
+  _module["tree"] = mock.patch.object(user, "TREE_RECIPE", Path(_module["home"].name) / "no-tree.toml")
+  _module["tree"].start()
 
 
 def tearDownModule():
+  _module["tree"].stop()
   _module["patch"].stop()
   os.environ.clear()
   os.environ.update(_module["env"])
@@ -321,6 +324,38 @@ class UserLayerTest(unittest.TestCase):
         sync.return_value = 1
         self.assertEqual(user.refresh(), 1)
         self.assertIn("incomplete", notify.call_args.args[0])
+
+  def test_session_records_pending_then_confirmed_and_rejects_a_late_refresh(self):
+    recipe = self.recipe(self.first)
+    report = recipe.with_name("report.json")
+    report.write_text('{"operation_id":"a"}')
+    with mock.patch.object(user, "TREE_RECIPE", recipe), mock.patch.object(user, "open_review") as review:
+      out = io.StringIO()
+      with contextlib.redirect_stdout(out): self.assertEqual(user.sync(as_json=True), 0)
+      review.assert_not_called()
+      self.assertEqual(json.loads(out.getvalue())["status"], "pending")
+      self.assertEqual(json.loads(user.session_path().read_text())["status"], "pending")
+      self.assertEqual(user.sync(assume_yes=True), 0)
+      receipt = json.loads(user.session_path().read_text())
+      self.assertEqual((receipt["status"], receipt["operation_id"]), ("ok", "a"))
+      self.assertEqual(user.session_path().stat().st_mode & 0o777, 0o600)
+      report.write_text('{"operation_id":"b"}')
+      with mock.patch.object(user, "run") as run, self.assertRaisesRegex(user.UmamiError, "changed"):
+        user.refresh(operation="a")
+      run.assert_not_called()
+      self.assertEqual(json.loads(user.session_path().read_text()), receipt)
+
+  def test_json_failure_comes_from_setup_outcome_and_a_preview_never_confirms_it(self):
+    recipe = self.recipe(self.first, 'setup = "missing"')
+    recipe.with_name("report.json").write_text('{"operation_id":"broken"}')
+    with mock.patch.object(user, "TREE_RECIPE", recipe):
+      out = io.StringIO()
+      with contextlib.redirect_stdout(out): self.assertEqual(user.sync(assume_yes=True, as_json=True), 1)
+      self.assertEqual(json.loads(out.getvalue())["issues"][0]["action"], "acme.dock")
+      receipt = user.session_path().read_bytes()
+      self.assertEqual(json.loads(receipt)["status"], "failed")
+      self.assertEqual(user.sync(dry_run=True), 0)
+      self.assertEqual(user.session_path().read_bytes(), receipt)
 
   def test_a_plugin_the_user_removed_stays_removed(self):
     self.sync(self.first)

@@ -1,0 +1,128 @@
+#!/usr/bin/env -S python3 -I -B
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+
+
+def extract(box, *paths):
+  for package in paths: subprocess.run(["bsdtar", "-xf", str(package), "-C", str(box), "usr"], check=True)
+
+
+def unpack(box, base, settings):
+  extract(box, base, settings)
+  source = box / "usr/share/omarchy"
+  if not (source / "default/hypr/omarchy.lua").is_file(): raise ValueError(f"incomplete source from {base}")
+  for path in source.rglob("*"):
+    if path.is_symlink() and (link := path.readlink()).is_absolute():
+      target = box / str(link).lstrip("/")
+      if not target.resolve().is_relative_to(box): raise ValueError(f"external link in {base}: {path}")
+      path.unlink()
+      path.symlink_to(os.path.relpath(target, path.parent))
+  for path in source.rglob("*"):
+    if path.is_symlink() and not path.resolve(strict=True).is_relative_to(box):
+      raise ValueError(f"external link in {base}: {path}")
+  return source
+
+
+def inventory(root, follow=False):
+  result = {}
+  for current, dirs, files in os.walk(root, followlinks=follow):
+    folder = Path(current)
+    if folder == root: dirs[:] = [name for name in dirs if name not in (".git", ".flavor")]
+    if not follow: files.extend(name for name in dirs if (folder / name).is_symlink())
+    for name in files:
+      path = folder / name
+      info = path.stat(follow_symlinks=follow)
+      if stat.S_ISLNK(info.st_mode): digest = str(path.readlink())
+      else:
+        with path.open("rb") as file: digest = hashlib.file_digest(file, "sha256").hexdigest()
+      result[str(path.relative_to(root))] = (info.st_mode, info.st_size, digest)
+  return result
+
+
+def run(source, recipes):
+  from umami import compose, preview, recipe, review
+  stock = inventory(source, follow=True)
+  index = preview.SourceIndex(source)
+  row = {"files": len(stock), "bytes": sum(size for _, size, _ in stock.values()), "results": {}}
+  for name, path in recipes.items():
+    with tempfile.TemporaryDirectory(prefix="umami-matrix-") as tmp:
+      full, selected = Path(tmp) / "full", Path(tmp) / "selected"
+      flavor = recipe.load(path)
+      expected = preview.plan_tree(flavor, index, full, full=True, diff=True)
+      expected.pop("composed_at")
+      if expected["status"] == "failed": raise ValueError(f"{name} blocked on {source}: {expected['blocking']}")
+      for lua in sorted((full / "default/hypr").glob("flavor*.lua")): subprocess.run(["luac", "-p", str(lua)], check=True)
+      selection = index.select(flavor)
+      if selection:
+        actual = compose.Composer(flavor, source, selected, selection).run()
+        actual.pop("composed_at")
+        actual["files"] = preview.changed_files(source, selected, selection)
+        actual["diff"] = preview.unified(source, selected, actual["files"])
+        if expected != actual:
+          different = [k for k in set(expected) | set(actual) if expected.get(k) != actual.get(k)]
+          raise ValueError(f"{name} on {source}: reports differ in {different}")
+        projected = {k: v for k, v in stock.items() if k not in selection.selected}
+        projected.update(inventory(selected))
+        truth = inventory(full)
+        if truth != projected:
+          names = sorted(k for k in set(truth) | set(projected) if truth.get(k) != projected.get(k))
+          raise ValueError(f"{name} on {source}: file content or mode differs at {names[:10]}")
+      index.verify()
+      row["results"][name] = {
+          "status": expected["status"], "issues": [i.record() for i in review.issues(expected)],
+          "transforms": len(expected["transforms"]), "selective": bool(selection),
+          "staged_files": len(selection.selected) if selection else row["files"],
+          "staged_bytes": selection.size if selection else row["bytes"],
+          "matches": {t["id"]: t["matched"] for t in expected["transforms"] if t.get("matched")},
+      }
+  if inventory(source, follow=True) != stock: raise ValueError(f"source changed during check: {source}")
+  return row
+
+
+def matrix(args, box):
+  extract(box, args.package)
+  lib = box / "usr/lib/umami"
+  sys.path.insert(0, str(lib))
+  from umami import build
+  result = {"build": build.identity(), "bases": {}}
+  examples = box / "usr/share/umami/flavors"
+  recipes = {path.parent.name: path for path in sorted(examples.glob("*/recipe.toml"))}
+  if not recipes: raise ValueError("missing bundled recipes")
+  for extra in args.collection:
+    additions = sorted(extra.resolve().glob("*/recipe.toml"))
+    if not additions: raise ValueError(f"no recipes found in {extra}")
+    for path in additions: recipes[f"{extra.name}/{path.parent.name}"] = path
+  def check(name, source):
+    if name in result["bases"]: raise ValueError(f"duplicate base {name}")
+    print(f"{name} · {len(recipes)} flavors", file=sys.stderr, flush=True)
+    result["bases"][name] = run(source, recipes)
+  for source in args.source: check(str(source), source.resolve())
+  for folder in args.cache:
+    found = 0
+    for base in sorted(folder.glob("omarchy-*.pkg.tar.zst")):
+      suffix = base.name.removeprefix("omarchy-")
+      settings = base.with_name("omarchy-settings-" + suffix)
+      if not suffix.removeprefix("dev-")[:1].isdigit() or not settings.exists(): continue
+      with tempfile.TemporaryDirectory(prefix="umami-base-") as tmp:
+        check(suffix.removesuffix(".pkg.tar.zst"), unpack(Path(tmp).resolve(), base, settings))
+        found += 1
+    if not found: raise ValueError(f"No matching Omarchy and settings packages in {folder}")
+  print(json.dumps(result, indent=2))
+
+
+if __name__ == "__main__":
+  p = argparse.ArgumentParser(description="Check packaged recipe previews against full trees and independent hashes, modes and Lua syntax.")
+  p.add_argument("package", type=Path)
+  p.add_argument("--collection", action="append", default=[], type=Path, help="optional extra collection of flavor folders")
+  p.add_argument("--cache", action="append", default=[], type=Path, help="folder with matching Omarchy and settings packages")
+  p.add_argument("--source", action="append", default=[], type=Path, help="unpacked stock tree")
+  options = p.parse_args()
+  if not options.cache and not options.source: options.source = [Path("/usr/share/omarchy")]
+  with tempfile.TemporaryDirectory(prefix="umami-package-") as directory: matrix(options, Path(directory).resolve())

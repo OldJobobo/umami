@@ -226,7 +226,11 @@ def main(argv=None) -> int:
     cmd = sub.add_parser(name, **({"help": help_text} if help_text is not None else {}))
     for opt_names, kw in specs: cmd.add_argument(*opt_names, **kw)
     cmd.set_defaults(func=func)
-  args = parser.parse_args(argv)
+  tokens = list(sys.argv[1:] if argv is None else argv)
+  if tokens and tokens[0] in ("check", "explain"):
+    args = sub.choices[tokens[0]].parse_intermixed_args(tokens[1:])
+    args.command = tokens[0]
+  else: args = parser.parse_args(tokens)
   if getattr(args, "summary", False) and not args.json: parser.error("--summary requires --json")
   if getattr(args, "summary", False) and getattr(args, "diff", False): parser.error("--summary omits diffs. Use --json --diff for the full report.")
   try: return args.func(args)

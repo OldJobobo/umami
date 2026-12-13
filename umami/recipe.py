@@ -1,13 +1,20 @@
-import os, re, tomllib
+import difflib, os, re, tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
-from . import tiers
+from . import lua, tiers
 REQUIRED_KEYS = {
     "file.add": ["path", "source"], "file.remove": ["path"], "patch": ["file", "anchor"], "diff": [], "lua.set": ["path", "value"], "lua": [],
     "plugin.hypr": ["plugin", "file"], "bind.add": ["keys", "description"], "bind.replace": ["keys", "description"], "bind.remove": ["keys"],
     "window.rule": ["match", "rules"], "command.wrap": ["command"], "command.replace": ["command", "source"],
     "shell.plugins.add": ["source"], "shell.plugins.remove": ["ids"], "shell.plugins.replace": ["plugin", "source"], "shell": ["source"],
 }
+OPTIONS = {
+    "file.add": {"mode", "upstream_sha256"}, "patch": {"insert_before", "insert_after", "replace_with"},
+    "diff": {"source", "sources", "strip"}, "lua": {"source", "code"},
+    "command.wrap": {"before", "after", "after_on_failure"}, "command.replace": {"upstream_sha256"},
+    "bind.add": {"action", "run", "lua"}, "bind.replace": {"action", "run", "lua"}, "bind.remove": {"optional"},
+}
+COMMON = {"id", "type", "required", "locked", "over_theme", "satisfied_if"}
 LOCKABLE = {"lua.set", "lua", "bind.add", "bind.replace", "bind.remove", "plugin.hypr", "shell.plugins.remove", "window.rule"}
 OVER_THEME, BAR_SECTIONS = {"lua.set", "lua"}, {"left", "centerBegin", "center", "centerEnd", "tray", "right"}
 UNIT_KINDS, POWER_PROFILES, RESERVED_BG = (".service", ".socket", ".timer", ".path"), ("power-saver", "balanced", "performance"), {"recipe.toml", "report.json", "removed"}
@@ -47,7 +54,11 @@ _all_list = lambda val, pred: isinstance(val, list) and all(pred(x) for x in val
 def require(ok, message: str):
   if not ok: raise RecipeError(message)
 def _check_keys(table: dict, allowed: set, where: str):
-  if unknown := set(table) - allowed: raise RecipeError(f"{where}: unknown keys {', '.join(sorted(unknown))}")
+  if unknown := set(table) - allowed:
+    key = sorted(unknown)[0]
+    similar = difflib.get_close_matches(key, sorted(allowed), n=1, cutoff=0.65)
+    hint = f" Did you mean {similar[0]!r}?" if similar else ""
+    raise RecipeError(f"{where}: unknown field {key!r}.{hint}")
 def _match(pattern: str, value) -> bool: return isinstance(value, str) and bool(re.fullmatch(pattern, value))
 def plain_text(value) -> bool: return isinstance(value, str) and bool(value) and not any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
 def _valid_mode(mode) -> bool: return isinstance(mode, str) and bool(re.fullmatch(r"0?[0-7]{3}", mode))
@@ -84,13 +95,32 @@ def _check_transform(where: str, raw: dict, seen: set) -> Transform:
   require(plain_text(tid) and tid not in seen, f"{where}: id must be one line of text" if not plain_text(tid) else f"{where}: duplicate id {tid!r}")
   seen.add(tid)
   tag = f"{where} ({tid})"
-  require(ttype in REQUIRED_KEYS, f"{tag}: unknown type {ttype!r}")
+  require(isinstance(ttype, str) and ttype in REQUIRED_KEYS, f"{tag}: unknown type {ttype!r}")
+  _check_keys(raw, COMMON | set(REQUIRED_KEYS[ttype]) | OPTIONS.get(ttype, set()), tag)
   if missing := [key for key in REQUIRED_KEYS[ttype] if key not in raw]: raise RecipeError(f"{tag}: {ttype} needs {', '.join(missing)}")
+  for key in ("required", "after_on_failure"):
+    require(isinstance(raw.get(key, False), bool), f"{tag}: {key} must be true or false")
+  for key in ("path", "file", "source", "command", "plugin", "upstream_sha256"):
+    require(key not in raw or plain_text(raw[key]), f"{tag}: {key} must be one line of text")
+  for key in ("anchor", "insert_before", "insert_after", "replace_with", "before", "after", "code", "lua"):
+    require(key not in raw or isinstance(raw[key], str), f"{tag}: {key} must be text")
+  if "anchor" in raw: require(raw["anchor"], f"{tag}: anchor must not be empty")
+  if "strip" in raw: require(type(raw["strip"]) is int and 0 <= raw["strip"] <= 2147483647, f"{tag}: strip must be a non-negative integer")
+  if "sources" in raw: require(_all_list(raw["sources"], plain_text), f"{tag}: sources must be paths")
+  if "satisfied_if" in raw:
+    check = raw["satisfied_if"]
+    require(isinstance(check, dict) and set(check) == {"file", "contains"} and plain_text(check["file"])
+            and not Path(check["file"]).is_absolute() and ".." not in Path(check["file"]).parts and isinstance(check["contains"], str) and check["contains"],
+            f"{tag}: satisfied_if needs file (inside the tree) and contains (literal text)")
   try:
+    if ttype == "lua.set": lua.literal(raw["value"])
     if ttype in ("bind.add", "bind.replace"):
       require(plain_text(raw["keys"]) and plain_text(raw["description"]), f"{tag}: keys and description must be one line of text")
       require(sum(key in raw for key in ("action", "run", "lua")) == 1, f"{tag}: {ttype} needs exactly one of action, run, lua")
       if "action" in raw: tiers.check_action(raw["action"])
+      if "run" in raw:
+        require(isinstance(raw["run"], (str, dict)), f"{tag}: run must be text or a table")
+        lua.literal(raw["run"])
     elif ttype == "window.rule": tiers.check_window_rule(raw["match"], raw["rules"])
     elif ttype in _TYPE_RULES: require(_TYPE_RULES[ttype][0](raw), f"{tag}: {_TYPE_RULES[ttype][1]}")
   except ValueError as error: raise RecipeError(f"{tag}: {error}") from error
@@ -100,7 +130,7 @@ def _check_transform(where: str, raw: dict, seen: set) -> Transform:
     require(not val or ttype in allowed, f"{tag}: {ttype} cannot be {name} (only {', '.join(sorted(allowed))})")
   require(not (over_theme and locked), f"{tag}: locked already wins over the theme; drop over_theme")
   options = {key: val for key, val in raw.items() if key not in ("id", "type", "required", "locked", "over_theme")}
-  return Transform(tid, ttype, bool(raw.get("required", False)), options, locked or ttype == "shell.plugins.remove", over_theme)
+  return Transform(tid, ttype, raw.get("required", False), options, locked or ttype == "shell.plugins.remove", over_theme)
 def _check_plugins(raw_list) -> tuple[list, set]:
   plugins, seen = [], set()
   script_ok = lambda val: plain_text(val) and not val.startswith("/") and ".." not in Path(val).parts
@@ -111,7 +141,7 @@ def _check_plugins(raw_list) -> tuple[list, set]:
     require(isinstance(pid, str) and tiers.SHELL_ID.fullmatch(pid) and pid not in seen, f"{where}: bad or duplicate plugin id {pid!r}")
     seen.add(pid)
     require(plain_text(raw["repo"]) and ("note" not in raw or isinstance(raw["note"], str)), f"{where} ({pid}): invalid repo or note")
-    require("section" not in raw or raw["section"] in BAR_SECTIONS, f"{where} ({pid}): section must be one of {', '.join(sorted(BAR_SECTIONS))}")
+    require("section" not in raw or (plain_text(raw["section"]) and raw["section"] in BAR_SECTIONS), f"{where} ({pid}): section must be one of {', '.join(sorted(BAR_SECTIONS))}")
     require("index" not in raw or (type(raw["index"]) is int and raw["index"] >= 0), f"{where} ({pid}): index must be a whole number")
     require(all(step not in raw or script_ok(raw[step]) for step in ("setup", "teardown")) and ("teardown" not in raw or "setup" in raw),
             f'{where} ({pid}): setup/teardown is a script inside the plugin, and teardown needs setup')
@@ -120,8 +150,12 @@ def _check_plugins(raw_list) -> tuple[list, set]:
 def load(path) -> Recipe:
   path = Path(path).resolve()
   try: data = tomllib.loads(path.read_text())
-  except (OSError, tomllib.TOMLDecodeError) as error: raise RecipeError(f"cannot read recipe {path}: {error}") from error
+  except (OSError, ValueError) as error: raise RecipeError(f"cannot read recipe {path}: {error}") from error
+  _check_keys(data, {"flavor", "transform", "defaults", "locked", "plugin", "package", "suite", "system"}, str(path))
   meta = data.get("flavor", {})
+  require(isinstance(meta, dict), "[flavor] must be a table")
+  _check_keys(meta, {"name", "code", "omarchy"}, "[flavor]")
+  require("omarchy" not in meta or plain_text(meta["omarchy"]), "[flavor] omarchy must be a version string")
   require(isinstance(meta, dict) and meta.get("name") and plain_text(meta["name"]), "[flavor] name must be one line of text")
   require(isinstance(code := meta.get("code", False), bool), "[flavor] code must be true or false")
   recipe, seen = Recipe(name=meta["name"], path=path, omarchy=meta.get("omarchy", ""), code=code), set()
@@ -214,7 +248,8 @@ def check_bar_defaults(bar, name="defaults"):
           f"[{name}.bar] remove must be a list of widget ids")
   for kind in ("add", "move"):
     entries = bar.get(kind, [])
-    ok = lambda e: isinstance(e, dict) and not set(e) - {"id", "section", "index"} and plain_text(e.get("id")) and e.get("section") in BAR_SECTIONS
+    ok = lambda e: (isinstance(e, dict) and not set(e) - {"id", "section", "index"} and plain_text(e.get("id"))
+                    and plain_text(e.get("section")) and e["section"] in BAR_SECTIONS)
     require(_all_list(entries, ok), f"[{name}.bar] {kind} entries need id and a section ({', '.join(sorted(BAR_SECTIONS))}), optional index")
     require(all("index" not in e or (type(e["index"]) is int and e["index"] >= 0) for e in entries), f"[{name}.bar] {kind} index must be a whole number")
   set_ok = lambda e: isinstance(e, dict) and set(e) == {"id", "key", "value"} and isinstance(e["value"], str) and plain_text(e["id"]) and plain_text(e["key"])
@@ -224,6 +259,7 @@ def check_packages(raw_list) -> list:
   for where, raw in _iter_tables(raw_list, "package"):
     require(_match(r"[a-z0-9@_+][a-z0-9@._+-]*", name := raw.get("name")), f"{where}: needs a package name")
     _check_keys(raw, {"name", "note", "remove"}, f"{where} ({name})")
+    require(isinstance(raw.get("note", ""), str), f"{where}: note must be text")
     require(name not in seen and isinstance(raw.get("remove", False), bool), f"{where}: duplicate or invalid package {name!r}")
     seen.add(name)
     packages.append(dict(raw))
@@ -234,7 +270,8 @@ def check_suites(raw_list, packages: set, plugins: set) -> list:
     sid = raw["id"]
     require(isinstance(sid, str) and tiers.SHELL_ID.fullmatch(sid) and sid not in seen and sid not in plugins, f"{where}: bad or duplicate suite id {sid!r}")
     seen.add(sid)
-    require(raw["package"] in packages, f"{where} ({sid}): package {raw['package']!r} is not a [[package]] of this recipe")
+    require(isinstance(raw.get("note", ""), str), f"{where}: note must be text")
+    require(plain_text(raw["package"]) and raw["package"] in packages, f"{where} ({sid}): package {raw['package']!r} is not a [[package]] of this recipe")
     require(_match(r"[a-z0-9][a-z0-9._-]*", raw["command"]), f"{where} ({sid}): command must be a bare command name")
     for step in ("install", "update", "uninstall"):
       require(bool(raw[step]) and _all_list(raw[step], lambda arg: _match(r"-{0,2}[A-Za-z0-9][A-Za-z0-9._=-]*", arg)),

@@ -458,6 +458,23 @@ class ComposeTest(Fixture):
 
 
 class RecipeTest(Fixture):
+  def test_unknown_keys_are_rejected_with_a_correction(self):
+    body = '[[transform]]\nid = "must"\ntype = "file.remove"\npath = "absent"\nrequierd = true'
+    with self.assertRaisesRegex(RecipeError, "must.*requierd.*required"): self.recipe(body)
+    with self.assertRaisesRegex(RecipeError, "flavor.*cdoe.*code"): self.recipe("cdoe = true")
+    with self.assertRaisesRegex(RecipeError, "defualts.*defaults"): self.recipe("[defualts]\ntheme = 'Nord'")
+    with self.assertRaisesRegex(RecipeError, "insert_befor.*insert_before"):
+      self.recipe('[[transform]]\nid = "change"\ntype = "patch"\nfile = "path"\nanchor = "a"\ninsert_befor = "b"')
+
+  def test_validation_rejects_incorrect_option_types_before_composition(self):
+    for extra in ('required = "false"', 'required = 1', 'strip = true', 'strip = -1', 'strip = "1"', 'satisfied_if = { file = "../a", contains = "b" }'):
+      with self.subTest(extra=extra), self.assertRaises(RecipeError):
+        self.recipe('[[transform]]\nid = "must"\ntype = "diff"\nsource = "a.diff"\n' + extra)
+    for option in ('after_on_failure = "yes"', 'after = 1', "command = false"):
+      with self.subTest(option=option), self.assertRaises(RecipeError):
+        self.recipe('[[transform]]\nid = "must"\ntype = "command.wrap"\nbefore = "true"\n' +
+                    ('' if option.startswith('command') else 'command = "omarchy-test"\n') + option)
+
   def test_unknown_type_is_rejected(self):
     with self.assertRaises(RecipeError):
       self.recipe('[[transform]]\nid = "x"\ntype = "nope"\n')

@@ -1,6 +1,7 @@
-import calendar, contextlib, ctypes, datetime, functools, json, os, pwd, re, shlex, shutil, subprocess, time
+import calendar, contextlib, csv, ctypes, datetime, functools, io, json, os, pwd, re, shlex, shutil, subprocess, time
 from pathlib import Path
 from . import build, ui
+from .host import Machine
 from .journal import Operation, Publication, fingerprint, sibling
 from .compose import Composer
 from .recipe import UmamiError, load
@@ -36,12 +37,25 @@ def locked(command):
     require_root()
     with state_lock(): return command(*args, **kwargs)
   return run
+def _snapshots():
+  found = {}
+  try:
+    configs = _run(["snapper", "--csvout", "list-configs"], timeout=10)
+    for row in list(csv.reader(configs.stdout.splitlines()))[1:] if not configs.returncode else ():
+      if len(row) < 2: continue
+      result = _run(["snapper", "--csvout", "-c", row[0], "list", "--columns", "number"], timeout=10)
+      if result.returncode == 0: found[(row[0], row[1])] = {int(n) for n in result.stdout.splitlines() if n.isdigit()}
+  except (OSError, csv.Error, subprocess.TimeoutExpired): pass
+  return found
 def snapshot(why: str):
+  before = _snapshots()
   try: result = _run(["omarchy-snapshot", "create"])
   except OSError: return "unavailable"
   if result.returncode == 0:
-    ui.say(f"The snapshot command completed before {why}. Check the boot menu for recovery options.")
-    return "created"
+    observed = [{"config": key[0], "path": key[1], "number": n} for key, ids in _snapshots().items() if key in before for n in sorted(ids - before[key])]
+    if observed: ui.say(f"New Snapper snapshots before {why}: " + ", ".join(f"{s['path']} #{s['number']}" for s in observed))
+    else: ui.say(f"The snapshot command completed before {why}, but no new snapshot could be verified.")
+    return {"status": "observed" if observed else "unverified", "snapshots": observed}
   elif result.returncode != 127:
     lines = re.sub(r"\x1b\[[0-9;]*m", "", result.stderr or result.stdout).strip().splitlines()
     ui.say(f"No snapshot before {why}" + (f": {lines[0][:200]}" if lines else ""))
@@ -116,7 +130,10 @@ def _compose(recipe=None) -> tuple[dict, Path]:
               "transforms": [], "code": [], "builtin": [], "source": str(STOCK), "composed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
   return {**report, "package": package_version()}, new
 def _base():
-  return {"package": package_version(), "source_sha256": fingerprint(STOCK, follow=True) if STOCK.is_dir() else ""}
+  base = {"package": package_version(), "source_sha256": fingerprint(STOCK, follow=True) if STOCK.is_dir() else ""}
+  if STOCK == Path("/usr/share/omarchy"):
+    base["settings"] = _run(["pacman", "-Q", "omarchy-settings-dev", "omarchy-settings"]).stdout.strip()
+  return base
 def _publication(action):
   folders, files = {"tree": TREE}, {"report": REPORT}
   if action == "flavor":
@@ -141,7 +158,7 @@ def _publish(operation, report, new, staged=None):
   expected = {"report": [json.dumps(report, indent=2) + "\n", 0o644]}
   if staged: expected.update(config=[_config(TREE), 0o644], sudoers=[_sudoers(TREE), 0o440], removed=None)
   operation.begin("publish")
-  publication.prepare(operation, expected, added_safe_directory=bool(staged and not _is_safe_directory()))
+  tree_hash = publication.prepare(operation, expected, added_safe_directory=bool(staged and not _is_safe_directory()))
   try:
     if staged: _swap_dir(staged, RECIPE.parent)
     publish(new)
@@ -153,7 +170,7 @@ def _publish(operation, report, new, staged=None):
     if ui.read_ledger(TREE / ".flavor/report.json", {}) != report: raise UmamiError("Published report does not match the staged report.")
     _write_report(report, REPORT)
     if ui.read_ledger(REPORT, {}) != report: raise UmamiError("Could not verify the active report.")
-    operation.done(published=True)
+    operation.done(published=True, tree_sha256=tree_hash)
   except BaseException as error:
     try: _undo_publication(operation, publication)
     except Exception as recovery:
@@ -349,11 +366,11 @@ def _pacman_ts(text: str, utc: bool = True) -> int | None:
   try: return (calendar.timegm if utc else lambda t: int(time.mktime(t)))(time.strptime(text, "%a %b %d %H:%M:%S %Y"))
   except ValueError: return None
 def installed_packages() -> dict: return {name: entry["flavor"] if isinstance(entry, dict) else entry for name, entry in package_record().items()}
-def package_record() -> dict: return ui.read_json(PACKAGES, {})
+def package_record() -> dict: return ui.read_ledger(PACKAGES, {})
 def save_packages(record: dict): ui.write_json(PACKAGES, record, unlink_empty=True)
-def dropped_packages() -> dict: return ui.read_json(DROPPED, {})
+def dropped_packages() -> dict: return ui.read_ledger(DROPPED, {})
 def save_dropped(record: dict): ui.write_json(DROPPED, record, unlink_empty=True)
-def load_system() -> dict: return ui.read_json(SYSTEM, {})
+def load_system() -> dict: return ui.read_ledger(SYSTEM, {})
 def save_system(record: dict): ui.write_json(SYSTEM, record, unlink_empty=True)
 def install_date(name: str) -> str: return _pacman_field("-Qi", name, "Install Date", utc=True)
 def installed_since(name: str, start: float) -> bool: return (ts := _pacman_ts(install_date(name))) is not None and ts >= int(start)
@@ -368,30 +385,69 @@ def _upgraded_not_replaced(name: str, installed_str: str, utc: bool = True) -> b
             if datetime.datetime.fromisoformat(m.group(1)).timestamp() > since: actions.append(m.group(2))
   except OSError: return False
   return "removed" not in actions and any(a in ("upgraded", "reinstalled") for a in actions)
+def _package_file(): return STATE / "package-action.json"
+def _settle_packages(action):
+  kind, names, flavor = action["kind"], action["names"], action["flavor"]
+  adding = kind in ("install", "restore")
+  observed = [name for name in names if _pacman_q("-Q", name) == adding]
+  changed = set(observed)
+  if kind == "install":
+    record = package_record()
+    for name in observed:
+      date = install_date(name)
+      if date and action.get("receipts", {}).get(name) == date:
+        record[name] = {"flavor": flavor, "installed": date, "utc": True}
+    save_packages(record)
+  elif kind == "drop":
+    save_dropped({**dropped_packages(), **{name: flavor for name in observed}})
+  elif kind == "restore": save_dropped({n: f for n, f in dropped_packages().items() if n not in changed})
+  elif kind == "uninstall": save_packages({n: f for n, f in package_record().items() if n not in changed})
+  else: raise UmamiError("Unknown package transaction. Review package-action.json.")
+  path = STATE / "package-results.json"
+  results = ui.read_ledger(path, {})
+  if not results or results.get("operation_id") != action.get("operation_id"):
+    results = {"operation_id": action.get("operation_id"), "actions": []}
+  if not any(item["started"] == action["started"] for item in results["actions"]):
+    results["actions"].append({**action, "confirmed": observed, "unconfirmed": sorted(set(names) - changed)})
+    ui.write_json(path, results)
+  _package_file().unlink(missing_ok=True)
+  return sorted(set(names) - changed)
+def _package_run(kind, names, flavor="", extra=()):
+  if _package_file().exists(): raise UmamiError("An interrupted package transaction needs review. Run sudo umami repair --dry-run.")
+  op = Operation.read(STATE).data
+  action = {"kind": kind, "names": names, "extra": list(extra), "flavor": flavor, "operation_id": op.get("id"), "started": time.time()}
+  ui.write_json(_package_file(), action)
+  command = "omarchy-pkg-add" if kind in ("install", "restore") else "omarchy-pkg-drop"
+  env = {k: v for k, v in os.environ.items() if k not in ("OMARCHY_PKG_DEFER", "OMARCHY_PKG_QUEUE_FILE")}
+  result = subprocess.run([command, *names], env=env)
+  action["returncode"] = result.returncode
+  if kind == "install": action["receipts"] = {name: install_date(name) for name in names if installed_since(name, action["started"])}
+  ui.write_json(_package_file(), action)
+  unconfirmed = _settle_packages(action)
+  if result.returncode or unconfirmed: raise UmamiError(f"Could not verify package {kind}: {', '.join(unconfirmed or names)}. Check umami status.")
 def install_packages(packages: list, flavor: str = ""):
   if not (missing := [p["name"] for p in packages if not _pacman_q("-Q", p["name"])]): return
   for name in missing:
     if not (repo := _pacman_field("-Si", name, "Repository")):
       raise UmamiError(f"package {name} is in none of this machine's pacman repositories, and a flavor installs only from those, never the AUR.")
     ui.say(f"Installing package {name} from the {repo} repository")
-  start = time.time()
-  if subprocess.run(["omarchy-pkg-add", *missing]).returncode != 0:
-    raise UmamiError(f"installing {', '.join(missing)} failed. The current flavor is unchanged.")
-  save_packages({**package_record(), **{name: {"flavor": flavor, "installed": install_date(name), "utc": True} for name in missing if installed_since(name, start)}})
+  _package_run("install", missing, flavor)
 def reinstall(names: list) -> bool:
   if not names: return True
   ui.say(f"Reinstalling {', '.join(names)}, which the flavor had removed")
-  if subprocess.run(["omarchy-pkg-add", *names]).returncode == 0: return True
-  return bool(ui.say(f"Reinstalling them failed; try again with: sudo umami remove, or omarchy-pkg-add {' '.join(names)}"))
+  _package_run("restore", names)
+  return True
 def required_by(name: str) -> set: return set() if (v := _pacman_field("-Qi", name, "Required By").split()) in ([], ["None"]) else set(v)
 def removal_set(names: list) -> list:
   if (out := _run(["pacman", "-Rsp", "--print-format", "%n", "--", *names])).returncode != 0:
     raise UmamiError(f"pacman can't remove {', '.join(names)}: " + (out.stderr or out.stdout).strip()[:300])
   return out.stdout.split()
-def _confirm_drop(names: list[str], prompt_lines: list[str], cancel_msg: str, assume_yes: bool) -> bool:
+def _confirm_drop(names, extra, prompt_lines, cancel_msg, assume_yes, flavor=None) -> bool:
   for line in prompt_lines: ui.say(line)
   if not (assume_yes or confirm("Remove them?")): return bool(ui.say(cancel_msg))
-  if subprocess.run(["omarchy-pkg-drop", *names]).returncode != 0: raise UmamiError(f"removing {', '.join(names)} failed.")
+  if set(removal_set(names)) != set(names) | set(extra):
+    raise UmamiError("The package removal list changed during confirmation. Review it again.")
+  _package_run("drop" if flavor is not None else "uninstall", names, flavor or "", extra)
   return True
 def drop_stock(names: list, flavor: str, assume_yes: bool):
   record = dropped_packages()
@@ -405,8 +461,7 @@ def drop_stock(names: list, flavor: str, assume_yes: bool):
   if not todo: return
   extra = sorted(set(removal_set(todo)) - set(todo))
   lines = [f"Apps {flavor} leaves out: {', '.join(todo)}" + (f" (with {', '.join(extra)})" if extra else ""), "umami remove reinstalls them."]
-  if _confirm_drop(todo, lines, f"Kept them. Remove them later with: sudo umami flavor {flavor} --yes", assume_yes):
-    save_dropped({**record, **{n: flavor for n in todo}})
+  _confirm_drop(todo, extra, lines, f"Kept them. Run sudo umami flavor {flavor} to review again.", assume_yes, flavor)
 def systemctl(*args) -> subprocess.CompletedProcess: return _run(["systemctl", *args])
 def _ufw(*args) -> subprocess.CompletedProcess: return _run(["ufw", *args])
 def channel_note(system: dict) -> str:
@@ -438,129 +493,16 @@ def wired_interfaces() -> list:
   net = Path("/sys/class/net")
   return sorted(d.name for d in net.iterdir() if (d / "device").exists() and not (d / "wireless").exists()
                 and (d / "type").read_text().strip() == "1") if net.is_dir() else []
-def wake_on_lan(record: dict) -> list:
-  ui.write_atomic(WAKE_ON_LAN, "# Written by umami: the flavor wakes on LAN. umami remove deletes it.\n[Link]\nWakeOnLan=magic\n")
-  was, lines = {}, []
-  for iface in wired_interfaces():
-    out = _run(["ethtool", iface]).stdout.splitlines()
-    val = lambda key: next((l.split(":", 1)[1].strip() for l in out if l.strip().startswith(key)), "")
-    if "g" not in val("Supports Wake-on"): continue
-    if (cur := val("Wake-on")) != "g" and _run(["ethtool", "-s", iface, "wol", "g"]).returncode == 0: was[iface] = cur or "d"
-    lines.append(f"  wake      on LAN through {iface}")
-  record["wake_on_lan"] = was
-  return lines or ["  note      no wired interface here can wake on LAN; it applies to one plugged in later"]
 def add_to_groups(system: dict, record: dict) -> list:
-  lines, have = [], {tuple(pair) for pair in record.setdefault("groups", [])}
-  for group in system.get("groups", []):
-    members = _run(["getent", "group", group]).stdout.strip().split(":")[-1].split(",")
-    for user in regular_users():
-      if (user, group) not in have and user not in members and _run(["gpasswd", "-a", user, group]).returncode == 0:
-        record["groups"].append([user, group])
-        save_system(record)
-        lines.append(f"  added     {user} to {group} (from their next login)")
+  lines = Machine().apply(system, groups_only=True)
+  record.update(load_system())
   return lines
 @locked
 def system_sync() -> int:
-  if not RECIPE.is_file(): return 0
-  for line in add_to_groups(load(RECIPE).system, record := load_system()): print(line.strip())
-  save_system({k: v for k, v in record.items() if k != "groups" or v})
+  if RECIPE.is_file():
+    for line in Machine().apply(load(RECIPE).system, groups_only=True): print(line.strip())
   return 0
-def keys_only(record: dict) -> list:
-  lines = []
-  _run(["ssh-keygen", "-A"])
-  ui.write_atomic(SSHD_KEYS_ONLY, "# Written by umami for the flavor's sshd; umami remove deletes it.\n"
-                                   "PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin no\n")
-  if (eff := _run(["sshd", "-T"])).returncode != 0 or not {"passwordauthentication no", "kbdinteractiveauthentication no"} <= {l.lower() for l in eff.stdout.splitlines()}:
-    SSHD_KEYS_ONLY.unlink()
-    raise UmamiError("sshd would still accept passwords (another sshd config overrides umami's), so it stays off.")
-  record["ssh"] = {"keys_only": True}
-  if shutil.which("ufw") and not ufw_has("22/tcp") and _ufw("limit", "22/tcp", "comment", "umami-sshd").returncode == 0:
-    _ufw("reload")
-    record["ssh"]["ufw"] = True
-    lines.append("  opened    port 22 in the firewall, rate limited")
-  if not any((Path(e.pw_dir) / ".ssh/authorized_keys").is_file() for e in pwd.getpwall() if e.pw_uid >= 1000):
-    lines.append("  note      no SSH key is authorized yet, and passwords are off: omarchy-setup-security-sshd adds one")
-  return lines
-def apply_system(system: dict) -> list:
-  record, lines, closed, opened = load_system(), [], False, False
-  services, wanted = record.setdefault("services", {}), {u: act for act, units in (system.get("services") or {}).items() for u in units}
-  undo_svc = {("enable", False): (("disable", "--"), "  disabled  {} (stops at the next boot)"), ("disable", True): (("enable", "--now", "--"), "  enabled   {} again")}
-  try:
-    for unit, entry in list(services.items()):
-      if wanted.get(unit) == entry["action"]: continue
-      if spec := undo_svc.get((entry["action"], entry["was"] == "enabled")):
-        systemctl(*spec[0], unit)
-        lines.append(spec[1].format(unit.removesuffix(".service")))
-      del services[unit]
-    if record.get("ssh") and wanted.get("sshd.service") != "enable":
-      entry = record.pop("ssh")
-      SSHD_KEYS_ONLY.unlink(missing_ok=True)
-      if systemctl("is-active", "--quiet", "sshd.service").returncode == 0: systemctl("reload", "sshd.service")
-      if entry.get("ufw"):
-        _ufw("delete", "limit", "22/tcp")
-        closed = True
-      lines.append("  removed   sshd's keys-only setting")
-    if system.get("boot") != "console" and (val := record.pop("boot", None)):
-      systemctl("set-default", val)
-      lines.append("  restored  booting to the desktop")
-    if system.get("sleep") is not False and "no_sleep" in record:
-      for path in (NO_SLEEP if (created := record.pop("no_sleep")) is True else map(Path, created)): path.unlink(missing_ok=True)
-      lines.append("  restored  sleep")
-    if not system.get("groups") and record.pop("users_path", None): systemctl("disable", "--now", USERS_PATH_UNIT)
-    if not system.get("timezone") and (was := record.pop("timezone", None)):
-      _run(["timedatectl", "set-timezone", was])
-      lines.append(f"  restored  timezone {was}")
-    keep_g = set(system.get("groups", []))
-    for pair in [p for p in record.get("groups", []) if p[1] not in keep_g]:
-      _run(["gpasswd", "-d", *pair])
-      lines.append(f"  removed   {pair[0]} from {pair[1]}")
-    record["groups"] = [p for p in record.get("groups", []) if p[1] in keep_g]
-    keep_p = set((system.get("firewall") or {}).get("allow", []))
-    for rule in [r for r in record.get("firewall", []) if r not in keep_p]:
-      _ufw("delete", "allow", rule)
-      record["firewall"].remove(rule)
-      closed = True
-      lines.append(f"  closed    port {rule}")
-    if "wake_on_lan" in record and not system.get("wake_on_lan"):
-      for iface, was in record.pop("wake_on_lan").items(): _run(["ethtool", "-s", iface, "wol", was])
-      WAKE_ON_LAN.unlink(missing_ok=True)
-      with contextlib.suppress(OSError): WAKE_ON_LAN.parent.rmdir()
-      lines.append("  restored  wake-on-LAN as it was")
-    for unit, action in wanted.items():
-      if unit in services: continue
-      was = systemctl("is-enabled", "--", unit).stdout.strip() or "unknown"
-      if unit == "sshd.service" and action == "enable" and not record.get("ssh"): lines += keys_only(record)
-      if (res := systemctl(action, "--now", "--", unit)).returncode != 0: raise UmamiError(f"systemctl {action} {unit} failed: " + (res.stderr or res.stdout).strip()[:300])
-      services[unit] = {"action": action, "was": was}
-      lines.append(f"  {action + 'd':<9} {unit.removesuffix('.service')}")
-    if system.get("boot") == "console" and not record.get("boot"):
-      record["boot"] = systemctl("get-default").stdout.strip() or "graphical.target"
-      systemctl("set-default", "multi-user.target")
-      lines.append("  boot      to a console from the next boot (sudo systemctl start sddm for the desktop)")
-    if system.get("sleep") is False and "no_sleep" not in record:
-      record["no_sleep"] = [str(p) for p in NO_SLEEP if not p.exists()]
-      for p in record["no_sleep"]:
-        ui.write_atomic(Path(p), "# Written by umami: the flavor never sleeps. umami remove deletes it.\n" + NO_SLEEP[Path(p)])
-      lines.append("  sleep     off: no suspend on idle, lid or key, and none in the menu (the lid from the next boot)")
-    lines += add_to_groups(system, record)
-    if system.get("groups") and not record.get("users_path") and systemctl("cat", "--", USERS_PATH_UNIT).returncode == 0:
-      systemctl("enable", "--now", USERS_PATH_UNIT)
-      record["users_path"] = True
-    if (tz := system.get("timezone")) and (cur := _run(["timedatectl", "show", "-p", "Timezone", "--value"]).stdout.strip()) != tz:
-      if _run(["timedatectl", "set-timezone", tz]).returncode != 0: raise UmamiError(f"setting timezone {tz} failed.")
-      record.setdefault("timezone", cur or "UTC")
-      lines.append(f"  timezone  {tz}")
-    if system.get("timezone") == record.get("timezone"): record.pop("timezone", None)
-    for rule in (r for r in (system.get("firewall") or {}).get("allow", []) if r not in record.setdefault("firewall", []) and not ufw_has(r)):
-      if _ufw("allow", rule, "comment", "umami").returncode != 0: raise UmamiError(f"ufw allow {rule} failed.")
-      record["firewall"].append(rule)
-      opened = True
-      lines.append(f"  opened    port {rule} in the firewall")
-    if system.get("wake_on_lan") and "wake_on_lan" not in record: lines += wake_on_lan(record)
-  finally:
-    if opened or closed: _ufw("reload")
-    save_system({k: v for k, v in record.items() if k not in ("firewall", "groups", "services") or v})
-  return lines
+def apply_system(system: dict) -> list: return Machine().apply(system)
 def hypr_session():
   if not (name := os.environ.get("SUDO_USER")) or name == "root": return None
   try: uid = pwd.getpwnam(name).pw_uid
@@ -633,7 +575,7 @@ def drop_packages(assume_yes: bool):
   if drop:
     names, extra = sorted(drop), sorted(set(removal_set(sorted(drop))) - drop)
     lines = [f"Packages the flavor installed: {', '.join(names)}", *([f"With them, packages only they needed: {', '.join(extra)}"] if extra else [])]
-    if not _confirm_drop(names, lines, "Kept them. Remove them later with: sudo umami remove", assume_yes): return
+    if not _confirm_drop(names, extra, lines, "Kept them. Remove them later with: sudo umami remove", assume_yes): return
   save_packages({name: entry for name, entry in record.items() if name in installed - drop})
 def _remove_host(op, assume_yes):
   op.begin("system")
@@ -682,19 +624,157 @@ def remove(assume_yes: bool = False) -> int:
     op.fail(error)
     raise
   return 0
-def status(as_json: bool = False) -> int:
-  configured, session = configured_path(), os.environ.get("OMARCHY_PATH", "")
-  report = json.loads(REPORT.read_text()) if REPORT.is_file() else None
-  if as_json: return print(json.dumps({"next_boot": configured, "this_session": session or None, "report": report}, indent=2)) or 0
-  if not report: return ui.say(f"No flavor installed. Pick one with: {ui.style('sudo umami flavor <name>', 'cyan')}") or 0
+def status_data():
+  from . import user
+  configured, session = configured_path(), os.environ.get("OMARCHY_PATH", "").rstrip("/")
+  report = ui.read_ledger(REPORT, {}) or None
+  if report: report.setdefault("transforms", [])
+  op = Operation.read(STATE).data
+  activation = ui.read_ledger(STATE / "activation.json", {})
+  receipt = ui.read_ledger(user.session_path(), {})
+  generation = (report or {}).get("operation_id") or (activation.get("id") if activation.get("action") == "remove" else None)
+  if not generation or receipt.get("operation_id") != generation: receipt = {}
+  if not receipt and generation: receipt = {"operation_id": generation, "status": "pending", "issues": []}
+  recovery = [key for key, name in (("publication", "recovery.json"), ("system", "system-plan.json"), ("packages", "package-action.json"),
+                                  ("update", "pending-update")) if (STATE / name).is_file()]
+  next_cmd = None
+  if recovery or activation.get("status") in ("failed", "running"): next_cmd = "umami repair --dry-run"
+  elif op.get("status") == "failed" and op.get("report"): next_cmd = f"umami explain {shlex.quote(op.get('source') or str(RECIPE))}"
+  elif op.get("status") in ("running", "failed"): next_cmd = "umami repair --dry-run"
+  elif receipt.get("status") == "failed":
+    next_cmd = {"remove": "umami user-sync --remove", "refresh": "umami refresh"}.get(receipt.get("scope"), "umami user-sync")
+  elif receipt.get("status") == "pending" and receipt.get("issues"):
+    next_cmd = "umami user-sync --remove --review" if receipt.get("scope") == "remove" else "umami user-sync --review"
+  elif report and configured == str(TREE) and session and session != configured: next_cmd = "Reboot to start the flavor."
+  elif report and ui.problems(report): next_cmd = f"umami explain {shlex.quote(str(RECIPE))}"
+  packages = ui.read_ledger(STATE / "package-results.json", {})
+  return {"schema": 1, "package_actions": packages.get("actions", []) if packages.get("operation_id") == op.get("id") else [], "next_boot": configured, "this_session": session or None, "report": report, "last_attempt": op or None,
+          "activation": activation or None, "user": receipt or None, "locks": locked_items(report) if report else [],
+          "recovery": recovery, "build": build.identity(), "next": next_cmd}
+
+def status(as_json: bool = False, summary: bool = False) -> int:
+  data = status_data()
+  report, op, active, receipt = data["report"], data["last_attempt"] or {}, data["activation"] or {}, data["user"] or {}
+  if as_json:
+    if summary:
+      data = {k: data[k] for k in ("schema", "this_session", "next_boot", "locks", "recovery", "next")} | {
+          "flavor": (report or {}).get("flavor"), "composition": (report or {}).get("status"), "operation_id": op.get("id"),
+          "last_attempt": op.get("status"), "phase": op.get("phase"), "activation": active.get("status"), "user": receipt.get("status")}
+    print(json.dumps(data, indent=None if summary else 2, separators=(",", ":") if summary else None))
+    return 0
+  configured, session = data["next_boot"], data["this_session"] or ""
   labels = {str(TREE): "flavor", str(STOCK): "stock Omarchy", "": "unknown"}
-  now, boot = labels.get(session.rstrip("/"), f"{session} (dev checkout)"), labels.get(configured.rstrip("/"), f"{configured} (dev checkout)")
+  now, boot = labels.get(session, f"{session} (dev checkout)"), labels.get(configured, f"{configured} (dev checkout)")
   where = (f"next boot: {boot} (session unknown)" if not session
-           else f"{now} (this session & next boot)" if session.rstrip("/") == configured.rstrip("/")
-           else f"{now} (this session) -> {boot} (next boot)")
-  lines = ui.header_lines(report, [("Active", where), ("Composed", f"{ui.when(report['composed_at'])} onto {ui.base(report)} ({ui.applied_count(report)} applied)")])
-  if off := ui.problems(report): lines += ["", ui.style("Needs attention:", "bold"), *ui.transform_lines(off)]
-  if builtin := ui.builtin_lines(report): lines += ["", *builtin]
-  lines += ["", ui.verdict_line(report, done=True), *ui.next_step_lines(ui.next_steps(report, report["flavor"]))]
+           else f"{now} (this session & next boot)" if session == configured else f"{now} (this session) -> {boot} (next boot)")
+  rows = [("Active", where)]
+  if report:
+    rows.append(("Composed", f"{ui.when(report.get('composed_at'))} onto {ui.base(report)} ({ui.applied_count(report)} applied)"))
+    if stamp := report.get("build"): rows.append(("Built by", f"Umami {stamp['version']} ({stamp['revision'][:12]})"))
+  if op: rows.append(("Last attempt", f"{op['action']} {op['flavor']} · {op['phase']} · {op['status']}"))
+  if active:
+    rows.append(("Machine", f"{active['action']} · {active['status']}"))
+    if snapshot := active.get("snapshot"):
+      if isinstance(snapshot, dict):
+        snapshot = ", ".join(f"{item['path']} #{item['number']}" for item in snapshot["snapshots"]) or snapshot["status"]
+      rows.append(("Snapshot", snapshot))
+  if receipt:
+    state = receipt["status"]
+    if state == "pending" and not receipt.get("issues"): state = "awaiting confirmation from this session"
+    rows.append(("User settings", state))
+  if data["locks"]: rows.append(("Locked", ", ".join(data["locks"])))
+  if data["recovery"]: rows.append(("Unfinished", ", ".join(data["recovery"])))
+  lines = ui.header_lines(report, rows) if report else ["No flavor installed.", *[f"{k}: {v}" for k, v in rows]]
+  if op.get("error"): lines += ["", ui.style("Last error: ", "red") + op["error"]]
+  for issue in receipt.get("issues", []): lines.append(f"  {issue['action']}: {issue['reason']}")
+  if report:
+    if off := ui.problems(report): lines += ["", ui.style("Needs attention:", "bold"), *ui.transform_lines(off)]
+    if builtin := ui.builtin_lines(report): lines += ["", *builtin]
+    if not (op.get("error") or data["recovery"] or receipt.get("status") in ("failed", "pending", "running")):
+      lines += ["", ui.verdict_line(report, done=True)]
+  if data["next"]: lines += ["", *ui.next_step_lines([data["next"]])]
+  elif not report and not op: lines += ["Pick one with sudo umami flavor <name>."]
   for line in lines: ui.say(line)
   return 0
+
+def _recovery_plan():
+  data, op = status_data(), Operation.read(STATE)
+  last, active, report = op.data, data["activation"] or {}, data["report"] or {}
+  def plan(action, steps, reason="", next_cmd=None):
+    return {"schema": 1, "operation_id": last.get("id"), "action": action, "steps": steps, "reason": reason, "next": next_cmd}
+  def manual(reason, command="umami status"): return plan("review", [], reason, command)
+  if "publication" in data["recovery"]:
+    if not last: return manual("The publication record has no matching operation.")
+    pub = _publication(last["action"])
+    if not os.access(pub.path, os.R_OK): return manual("Checking saved boot files needs root access.", "sudo umami repair --dry-run")
+    pub.inspect(op)
+    if last.get("published"): return plan("finish", ["Discard verified staging backups"], next_cmd="sudo umami repair")
+    return plan("rollback", ["Restore the previous recipe, tree, report and boot selection"], next_cmd="sudo umami repair")
+  if "packages" in data["recovery"]:
+    action = ui.read_ledger(_package_file(), {})
+    names = ", ".join(action["names"])
+    return plan("packages", [f"Check pacman records for {names}. No packages will be installed or removed."], next_cmd="sudo umami repair")
+  if "update" in data["recovery"]: return manual("An update could not recompose the tree.", "sudo umami recompose")
+  if active.get("action") == "remove" and active["status"] != "ok":
+    return manual(active.get("error") or "Removal did not finish.", "sudo umami remove")
+  if active.get("action") == "flavor" and active["status"] != "ok":
+    if active["id"] != last.get("id") or report.get("operation_id") != active["id"]:
+      return manual("A newer operation changed the active tree. Review the current recipe.", f"umami plan {RECIPE}")
+    if active["build"] != build.identity() or active["base"] != _base() or not RECIPE.is_file() or fingerprint(RECIPE.parent) != active["recipe_sha256"]:
+      return manual("The recipe, Umami or Omarchy changed since the switch.", f"umami plan {RECIPE}")
+    if configured_path() != str(TREE) or ui.read_ledger(TREE / ".flavor/report.json", {}) != report or fingerprint(TREE) != active.get("tree_sha256"):
+      return manual("The boot target or tree report changed independently. Left it alone.")
+    steps, recipe = [], load(RECIPE)
+    if active["steps"].get("system") != "ok":
+      path = STATE / "system-plan.json"
+      if path.is_file() and not os.access(path, os.R_OK): return manual("Inspecting system changes needs root access.", "sudo umami repair --dry-run")
+      pending = ui.read_ledger(path, {})
+      if pending:
+        if pending.get("desired") != recipe.system: return manual("The saved system plan belongs to a different recipe.")
+        steps.extend(Machine().pending(pending))
+      if not steps: steps.append("Verify machine settings")
+    if active["steps"].get("drops") != "ok" and (recipe.drops or dropped_packages()):
+      return manual("Package changes require a new review. No saved confirmation will be reused.", f"sudo umami flavor {RECIPE.parent}")
+    return plan("resume", [*steps, "Request a session refresh if a flavor is running"], next_cmd="sudo umami repair")
+  if last.get("status") in ("failed", "running"):
+    if last.get("rolled_back"): return manual("The previous tree was restored. Check the proposed recipe before retrying.", data["next"] if last.get("report") else "umami status")
+    return manual(last.get("error") or "The operation stopped before publication.", f"umami plan {shlex.quote(last.get('source') or str(RECIPE))}")
+  if "system" in data["recovery"]: return manual("A machine action is pending. Review the active recipe.", "sudo umami system-sync")
+  if (receipt := data["user"]) and receipt["status"] != "ok":
+    return manual("This user's session has not confirmed the switch.", data["next"] or "umami user-sync")
+  return plan("none", [], "No unfinished changes.")
+
+def _run_repair(plan):
+  op = Operation.read(STATE)
+  if plan["action"] == "packages":
+    _settle_packages(ui.read_ledger(_package_file(), {}))
+    return
+  if op.id != plan["operation_id"]: raise UmamiError("A newer operation started. Run repair --dry-run again.")
+  if plan["action"] == "rollback":
+    _undo_publication(op, _publication(op.data["action"]))
+    op.fail("The interrupted publication was rolled back. Review the recipe before switching again.")
+  elif plan["action"] == "finish":
+    _publication(op.data["action"]).discard()
+    if op.data["action"] == "recompose": op.finish()
+  elif plan["action"] == "resume":
+    try: _activate_host(op, load(RECIPE))
+    except BaseException as error:
+      op.fail(error)
+      raise
+
+def repair(dry_run=False, as_json=False):
+  if not dry_run: require_root()
+  with contextlib.nullcontext() if dry_run else state_lock():
+    try: plan = _recovery_plan()
+    except (UmamiError, OSError) as error:
+      plan = {"schema": 1, "action": "review", "steps": [], "reason": str(error), "next": "umami status"}
+    plan["dry_run"] = dry_run
+    if not dry_run and plan["steps"]:
+      with contextlib.redirect_stdout(io.StringIO()) if as_json else contextlib.nullcontext(): _run_repair(plan)
+      plan["next"] = "umami status"
+  if as_json: print(json.dumps(plan, indent=2))
+  else:
+    if plan["reason"]: ui.say(plan["reason"])
+    for step in plan["steps"]: ui.say(f"  {'Would run' if dry_run else 'Completed'}  {step}")
+    if plan["next"]: ui.say(f"Next: {plan['next']}")
+  return 2 if plan["action"] == "review" else 0

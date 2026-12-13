@@ -1,6 +1,6 @@
 import argparse, difflib, filecmp, json, os, subprocess, sys, tempfile
 from pathlib import Path
-from . import system, ui, user
+from . import build, system, ui, user
 from .compose import REPORT_DIR, Composer
 from .recipe import UmamiError, load
 
@@ -91,13 +91,21 @@ def main(argv=None) -> int:
             "Pass --json to plan, compose, or status for structured output.")
   parser = argparse.ArgumentParser(prog="umami", description="Compose a flavor recipe onto stock Omarchy.",
                                    epilog=epilog, formatter_class=argparse.RawDescriptionHelpFormatter)
+  if "--version" in (sys.argv[1:] if argv is None else argv):
+    stamp = build.identity()
+    print(f"umami {stamp['version']} ({stamp['revision'][:12]})")
+    return 0
+  parser.add_argument("--version", action="store_true", help="show the version and build revision")
   sub = parser.add_subparsers(dest="command", metavar="<command>", required=True)
   flag = lambda *names, **kw: (names, {"action": "store_true", **kw})
   common = ((("recipe",), {"help": "path to a flavor's recipe.toml"}),
             (("--source",), {"default": DEFAULT_SOURCE, "help": f"Omarchy tree to compose onto (default {DEFAULT_SOURCE})"}),
             flag("--json", help=JSON_HELP), flag("-v", "--verbose", help="show transform types and informational notes"))
   commands = [
-      ("status", "show active flavor and last composition result", lambda args: system.status(as_json=args.json), (flag("--json", help=JSON_HELP),)),
+      ("status", "show active flavor and last composition result", lambda args: system.status(as_json=args.json, summary=args.summary),
+       (flag("--json", help=JSON_HELP), flag("--summary", help="use compact JSON"))),
+      ("repair", "inspect or resume interrupted machine changes", lambda args: system.repair(dry_run=args.dry_run, as_json=args.json),
+       (flag("--dry-run", help="show pending steps without changing anything"), flag("--json", help=JSON_HELP))),
       ("plan", "preview a recipe in a scratch directory without changing the system", cmd_plan,
        (*common, flag("--files", help="list files that differ from stock"),
         flag("--diff", help="show full unified diff against stock"), (("--keep",), {"metavar": "DIR", "help": "keep a copy of the composed tree"}))),
@@ -127,10 +135,12 @@ def main(argv=None) -> int:
     for opt_names, kw in specs: cmd.add_argument(*opt_names, **kw)
     cmd.set_defaults(func=func)
   args = parser.parse_args(argv)
+  if getattr(args, "summary", False) and not args.json: parser.error("--summary requires --json")
   try: return args.func(args)
-  except UmamiError as error: return ui.error(str(error)) or 1
+  except (UmamiError, OSError, subprocess.SubprocessError) as error:
+    if isinstance(error, BrokenPipeError): return 0
+    if getattr(args, "json", False): print(json.dumps({"schema": 1, "status": "error", "error": str(error)}))
+    else: ui.error(str(error))
+    return 1
   except KeyboardInterrupt: return 130
-  except BrokenPipeError:
-    os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
-    return 0
 if __name__ == "__main__": sys.exit(main())

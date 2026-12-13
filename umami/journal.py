@@ -96,6 +96,7 @@ class Publication:
       if dirs[key][1] is None: raise UmamiError(f"Missing staged {key}")
     files = {k: [_file(path), expected[k]] for k, path in self.files.items()}
     ui.write_json(self.path, {"id": operation.id, "folders": dirs, "files": files, **fields}, private=True)
+    return dirs["tree"][1][1]
 
   def inspect(self, operation):
     data = ui.read_ledger(self.path, {})

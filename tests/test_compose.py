@@ -690,39 +690,57 @@ class SystemTest(unittest.TestCase):
     self.log = root / "calls.log"
     bin_dir = root / "bin"
     bin_dir.mkdir()
-    (bin_dir / "systemctl").write_text(
-        '#!/bin/bash\necho "$*" >> "$LOG"\n'
-        'case $1 in\n'
-        '  is-enabled) u=${3%.service}; var="WAS_${u//-/_}"; echo "${!var:-disabled}" ;;\n'
-        '  get-default) echo "${DEFAULT:-graphical.target}" ;;\n'
-        '  is-active) exit 1 ;;\n'
-        'esac\n')
-    (bin_dir / "systemctl").chmod(0o755)
-    (bin_dir / "sshd").write_text('#!/bin/bash\nprintf "passwordauthentication ${SSHD_PASSWORDS:-no}\\nkbdinteractiveauthentication no\\n"\n')
-    (bin_dir / "sshd").chmod(0o755)
-    (bin_dir / "gpasswd").write_text('#!/bin/bash\necho "gpasswd $*" >> "$LOG"\n')
-    (bin_dir / "gpasswd").chmod(0o755)
-    (bin_dir / "getent").write_text('#!/bin/bash\nvar="MEMBERS_$2"; echo "$2:x:999:${!var}"\n')
-    (bin_dir / "getent").chmod(0o755)
-    (bin_dir / "ufw").write_text('#!/bin/bash\necho "ufw $*" >> "$LOG"\n'
-                                 'case $1 in\n'
-                                 '  status) cat "$LOG.ufw" 2>/dev/null ;;\n'
-                                 '  show) cat "$LOG.ufw.added" 2>/dev/null ;;\n'
-                                 '  allow) echo "$2 ALLOW Anywhere" >> "$LOG.ufw" ;;\n'
-                                 'esac\n')
-    (bin_dir / "ufw").chmod(0o755)
-    (bin_dir / "timedatectl").write_text(
-        '#!/bin/bash\necho "timedatectl $*" >> "$LOG"\n'
-        'case $1 in\n'
-        '  show) cat "$LOG.tz" 2>/dev/null || echo "${TZ_NOW:-Europe/Amsterdam}" ;;\n'
-        '  set-timezone) echo "$2" > "$LOG.tz" ;;\n'
-        'esac\n')
-    (bin_dir / "timedatectl").chmod(0o755)
-    (bin_dir / "ethtool").write_text('#!/bin/bash\necho "ethtool $*" >> "$LOG"\n'
-                                     '[[ $1 == -s ]] || printf "\\tSupports Wake-on: pumbg\\n\\tWake-on: d\\n"\n')
-    (bin_dir / "ethtool").chmod(0o755)
-    (bin_dir / "ssh-keygen").write_text("#!/bin/bash\n")
-    (bin_dir / "ssh-keygen").chmod(0o755)
+    scripts = {
+        "systemctl": """
+          echo "$*" >> "$LOG"
+          unit=${!#}
+          state="$LOG.svc-$unit"
+          case $1 in
+            is-enabled) u=${unit%.service}; var="WAS_${u//[^a-zA-Z0-9]/_}"; cat "$state" 2>/dev/null || echo "${!var:-disabled}" ;;
+            enable|disable) echo "${1}d" > "$state" ;;
+            get-default) cat "$LOG.boot" 2>/dev/null || echo "${DEFAULT:-graphical.target}" ;;
+            set-default) echo "$2" > "$LOG.boot" ;;
+            is-active) exit 1 ;;
+          esac
+        """,
+        "sshd": 'printf "passwordauthentication ${SSHD_PASSWORDS:-no}\\nkbdinteractiveauthentication no\\n"',
+        "gpasswd": """
+          echo "gpasswd $*" >> "$LOG"
+          if [[ $1 == -a ]]; then echo "$2" >> "$LOG.group-$3"; else sed -i "/^$2$/d" "$LOG.group-$3"; fi
+        """,
+        "getent": """
+          var="MEMBERS_$2"
+          members=$(paste -sd, "$LOG.group-$2" 2>/dev/null)
+          echo "$2:x:999:${!var},$members"
+        """,
+        "ufw": """
+          echo "ufw $*" >> "$LOG"
+          case $1 in
+            status) cat "$LOG.ufw" 2>/dev/null || true ;;
+            show) cat "$LOG.ufw.added" 2>/dev/null || true ;;
+            allow|limit) echo "$2 ALLOW Anywhere" >> "$LOG.ufw"; echo "ufw $*" >> "$LOG.ufw.added" ;;
+            delete) sed -i "\\|^ufw $2 $3 |d" "$LOG.ufw.added"; sed -i "\\|^$3 |d" "$LOG.ufw" ;;
+          esac
+        """,
+        "timedatectl": """
+          echo "timedatectl $*" >> "$LOG"
+          case $1 in
+            show) cat "$LOG.tz" 2>/dev/null || echo "${TZ_NOW:-Europe/Amsterdam}" ;;
+            set-timezone) echo "$2" > "$LOG.tz" ;;
+          esac
+        """,
+        "ethtool": """
+          echo "ethtool $*" >> "$LOG"
+          if [[ $1 == -s ]]; then echo "$4" > "$LOG.wake"; else
+            echo "Supports Wake-on: pumbg"
+            echo "Wake-on: $(cat "$LOG.wake" 2>/dev/null || echo d)"
+          fi
+        """,
+        "ssh-keygen": "exit 0",
+    }
+    for name, body in scripts.items():
+      (bin_dir / name).write_text("#!/bin/bash\n" + textwrap.dedent(body) + "\n")
+      (bin_dir / name).chmod(0o755)
     self.saved = dict(os.environ)
     os.environ.update({"PATH": f"{bin_dir}:/usr/bin", "LOG": str(self.log)})
     from umami import system
@@ -771,6 +789,62 @@ class SystemTest(unittest.TestCase):
     self.assertEqual(sorted(self.calls()), sorted(["disable -- docker.service", "enable --now -- bluetooth.service",
                                                    "set-default graphical.target"]))
     self.assertTrue(self.keys_only.exists())
+
+  def test_failed_service_restore_is_recorded_and_retried(self):
+    self.system.apply_system({"services": {"enable": ["test.service"]}})
+    before = self.system.load_system()
+    real = self.system.systemctl
+    def broken(*args):
+      if args[0] == "disable": return subprocess.CompletedProcess(args, 1, "", "busy")
+      return real(*args)
+    with mock.patch.object(self.system, "systemctl", broken), self.assertRaisesRegex(UmamiError, "busy"):
+      self.system.apply_system({})
+    self.assertEqual(self.system.load_system(), before)
+    self.assertTrue((self.system.STATE / "system-plan.json").exists())
+    self.system.apply_system({})
+    self.assertFalse(self.system.SYSTEM.exists())
+    self.assertFalse((self.system.STATE / "system-plan.json").exists())
+
+  def test_success_exit_without_the_expected_effect_is_still_a_failure(self):
+    self.system.apply_system({"boot": "console"})
+    real = self.system.systemctl
+    def unchanged(*args):
+      return subprocess.CompletedProcess(args, 0, "", "") if args[0] == "set-default" else real(*args)
+    with mock.patch.object(self.system, "systemctl", unchanged), self.assertRaisesRegex(UmamiError, "Could not verify"):
+      self.system.apply_system({})
+    self.assertEqual(self.system.load_system()["boot"], "graphical.target")
+    self.system.apply_system({})
+    self.assertEqual(self.system.load_system(), {})
+
+  def test_crash_between_service_change_and_ledger_save_does_not_repeat_it(self):
+    desired = {"services": {"enable": ["one.service", "two.service"]}}
+    with mock.patch.object(self.system, "save_system", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+      self.system.apply_system(desired)
+    self.assertEqual(self.calls(), ["enable --now -- one.service"])
+    self.system.apply_system(desired)
+    self.assertEqual(self.calls(), ["enable --now -- one.service", "enable --now -- two.service"])
+    self.assertEqual(sorted(self.system.load_system()["services"]), ["one.service", "two.service"])
+
+  def test_recovery_stops_when_the_pending_service_was_changed_independently(self):
+    desired = {"services": {"enable": ["one.service"]}}
+    with mock.patch.object(self.system, "save_system", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+      self.system.apply_system(desired)
+    Path(f"{self.log}.svc-one.service").write_text("masked\n")
+    with self.assertRaisesRegex(UmamiError, "changed independently"): self.system.apply_system(desired)
+    self.assertEqual(self.calls(), ["enable --now -- one.service"])
+
+  def test_admin_edits_to_owned_files_and_timezone_are_preserved(self):
+    self.system.apply_system({"sleep": False, "timezone": "Europe/Paris", "wake_on_lan": True})
+    tz = Path(f"{self.log}.tz")
+    first = next(iter(self.no_sleep))
+    first.write_text("mine")
+    self.wake.write_text("mine")
+    tz.write_text("Europe/Berlin")
+    lines = self.system.apply_system({})
+    self.assertEqual(tz.read_text(), "Europe/Berlin")
+    self.assertEqual(first.read_text(), "mine")
+    self.assertEqual(self.wake.read_text(), "mine")
+    self.assertEqual(sum("changed independently" in line for line in lines), 3)
 
   def test_omarchys_own_sleep_file_stays(self):
     omarchys = next(path for path in self.no_sleep)
@@ -1302,7 +1376,7 @@ class InstallPackagesTest(unittest.TestCase):
     (bin_dir / "pacman").write_text(
         '#!/bin/bash\necho "$*" >> "$PACMAN_LOG"\n'
         'case $1 in\n'
-        '  -Q|-Qq) [[ $3 == present-pkg || " $INSTALLED " == *" $3 "* ]] ;;\n'
+        '  -Q|-Qq) [[ ! -f $PACMAN_LOG.$3.removed && ( -f $PACMAN_LOG.$3.added || $3 == present-pkg || " $INSTALLED " == *" $3 "* ) ]] ;;\n'
         '  -Qqe) [[ " $EXPLICIT " == *" $3 "* ]] ;;\n'
         '  -Qi) var="NEEDS_${3//-/_}"; d="DATE_${3//-/_}"\n'
         '       printf "Name            : %s\\nRequired By     : %s\\nInstall Date    : %s\\n" "$3" "${!var:-None}" '
@@ -1311,9 +1385,9 @@ class InstallPackagesTest(unittest.TestCase):
         '  -Rsp) shift 4; printf "%s\\n" "$@" $ORPHANS ;;\n'
         'esac\n')
     (bin_dir / "pacman").chmod(0o755)
-    (bin_dir / "omarchy-pkg-add").write_text('#!/bin/bash\necho "add $*" >> "$PACMAN_LOG"\n')
+    (bin_dir / "omarchy-pkg-add").write_text('#!/bin/bash\necho "add $*" >> "$PACMAN_LOG"\nfor n in "$@"; do touch "$PACMAN_LOG.$n.added"; done\n')
     (bin_dir / "omarchy-pkg-add").chmod(0o755)
-    (bin_dir / "omarchy-pkg-drop").write_text('#!/bin/bash\necho "drop $*" >> "$PACMAN_LOG"\n')
+    (bin_dir / "omarchy-pkg-drop").write_text('#!/bin/bash\necho "drop $*" >> "$PACMAN_LOG"\nfor n in "$@"; do touch "$PACMAN_LOG.$n.removed"; done\n')
     (bin_dir / "omarchy-pkg-drop").chmod(0o755)
     self.saved = dict(os.environ)
     os.environ.update({"PATH": f"{bin_dir}:{os.environ['PATH']}", "PACMAN_LOG": str(self.log)})
@@ -1430,7 +1504,7 @@ class InstallPackagesTest(unittest.TestCase):
     fake_pacman.write_text(
         '#!/bin/bash\necho "$* TZ=$TZ" >> "$PACMAN_LOG"\n'
         'case $1 in\n'
-        '  -Q|-Qq) [[ " $INSTALLED " == *" $3 "* ]] ;;\n'
+        '  -Q|-Qq) [[ ! -f $PACMAN_LOG.$3.removed && ( -f $PACMAN_LOG.$3.added || $3 == present-pkg || " $INSTALLED " == *" $3 "* ) ]] ;;\n'
         '  -Qi) printf "Name            : %s\\nRequired By     : None\\nInstall Date    : %s\\n" "$3" '
         '"$(LC_ALL=C date -d \'@1767607200\' \'+%a %b %d %H:%M:%S %Y\')" ;;\n'
         '  -Rsp) shift 4; printf "%s\\n" "$@" ;;\n'
@@ -1455,6 +1529,32 @@ class InstallPackagesTest(unittest.TestCase):
     self.system.drop_packages(assume_yes=True)
     drops = [l for l in self.log.read_text().splitlines() if l.startswith("drop ")]
     self.assertEqual(drops, ["drop legacy-pkg upgraded-legacy"])
+
+  def test_confirmation_is_bound_to_the_reviewed_dependency_set(self):
+    self.system.save_packages({"tool": "server"})
+    os.environ["INSTALLED"] = "tool"
+    with mock.patch.object(self.system, "removal_set", side_effect=[["tool"], ["tool", "other"]]), \
+         mock.patch.object(self.system, "confirm", return_value=True), self.assertRaisesRegex(UmamiError, "changed"):
+      self.system.drop_packages(assume_yes=False)
+    self.assertFalse(any(line.startswith("drop ") for line in self.log.read_text().splitlines()))
+    self.assertEqual(self.system.installed_packages(), {"tool": "server"})
+
+  def test_interrupted_package_operation_only_reconciles_observed_results(self):
+    self.system.save_dropped({"office": "server"})
+    action = {"kind": "restore", "names": ["office"], "started": 1, "flavor": "server"}
+    (self.system.STATE / "package-action.json").write_text(json.dumps(action))
+    os.environ["INSTALLED"] = "office"
+    with mock.patch.object(self.system, "require_root"), mock.patch.object(self.system, "REPORT", self.system.STATE / "report.json"):
+      self.assertEqual(self.system.repair(dry_run=True), 0)
+      self.assertEqual(self.system.dropped_packages(), {"office": "server"})
+      self.assertEqual(self.system.repair(), 0)
+    self.assertEqual(self.installs(), [])
+    self.assertFalse(self.system.dropped_packages())
+
+  def test_package_command_returning_zero_without_installing_is_reported(self):
+    (Path(self.tmp.name) / "bin/omarchy-pkg-add").write_text("#!/bin/bash\nexit 0\n")
+    with self.assertRaisesRegex(UmamiError, "Could not verify"): self.system.install_packages([{"name": "repo-pkg"}])
+    self.assertEqual(self.system.installed_packages(), {})
 
   def test_a_package_in_no_repository_installs_nothing(self):
     from umami.system import install_packages
@@ -1691,6 +1791,73 @@ class SystemLifecycleTest(unittest.TestCase):
     self.assertEqual(json.loads(self.system.REPORT.read_text()), old_report)
     self.assertEqual(self.conf.read_text(), old_conf)
     self.assertFalse(self.etc.with_name(self.etc.name + ".new").exists())
+
+  def test_failed_machine_phase_repair_reuses_the_approved_tree_without_reinstalling_packages(self):
+    incoming = self.prepare_old()
+    with self.sandbox_switch():
+      self.system.apply_system.side_effect = UmamiError("machine busy")
+      with self.assertRaisesRegex(UmamiError, "machine busy"): self.system.flavor(incoming)
+      before = {p: p.read_bytes() for p in self.state.rglob("*") if p.is_file()}
+      ident = self.attempts()["id"]
+      self.assertEqual(self.system._recovery_plan()["action"], "resume")
+      self.assertEqual(self.system.repair(dry_run=True), 0)
+      self.assertEqual(before, {p: p.read_bytes() for p in self.state.rglob("*") if p.is_file()})
+      self.system.apply_system.side_effect = None
+      self.assertEqual(self.system.repair(), 0)
+      self.system.install_packages.assert_called_once()
+      self.system.snapshot.assert_called_once()
+      self.assertEqual(self.attempts()["id"], ident)
+      self.assertEqual(self.attempts()["status"], "ok")
+      self.assertEqual(self.system.status_data()["user"]["status"], "pending")
+
+  def test_repair_checks_the_recipe_base_tree_and_build_before_retry(self):
+    incoming = self.prepare_old()
+    with self.sandbox_switch():
+      self.system.apply_system.side_effect = UmamiError("machine busy")
+      with self.assertRaises(UmamiError): self.system.flavor(incoming)
+      for file in (self.stock / "version", self.system.RECIPE, self.system.TREE / "version"):
+        original = file.read_bytes()
+        file.write_text("changed")
+        self.assertEqual(self.system.repair(), 2)
+        self.assertEqual(file.read_text(), "changed")
+        file.write_bytes(original)
+      with mock.patch.object(self.system.build, "identity", return_value={"version": "different"}):
+        self.assertEqual(self.system.repair(), 2)
+      self.system.apply_system.assert_called_once()
+
+  def test_interrupted_swap_can_be_rolled_back_without_reapplying_the_recipe(self):
+    incoming = self.prepare_old()
+    with self.sandbox_switch(), mock.patch.object(self.system, "enable", side_effect=OSError("lost power")), \
+         mock.patch.object(self.system, "_undo_publication", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+      self.system.flavor(incoming)
+    self.assertEqual(load(self.system.RECIPE).name, "next")
+    self.assertEqual(self.system._recovery_plan()["action"], "rollback")
+    self.assertEqual(self.system.repair(dry_run=True), 0)
+    self.assertTrue((self.state / "tree.old/marker").is_file())
+    self.assertEqual(self.system.repair(), 0)
+    self.assert_old()
+    self.assertFalse((self.state / "recovery.json").exists())
+    self.assertEqual(self.system._recovery_plan()["action"], "review")
+
+  def test_status_separates_activation_from_matching_session_confirmation_and_shows_locks(self):
+    from umami import user
+    incoming = self.prepare_old()
+    with (Path(incoming) / "recipe.toml").open("a") as f: f.write('[locked]\ntheme = "Nord"\n')
+    receipt = self.root / "session.json"
+    with self.sandbox_switch(), mock.patch.object(user, "session_path", return_value=receipt):
+      self.assertEqual(self.system.flavor(incoming), 0)
+      receipt.write_text('{"operation_id":"previous","status":"ok"}')
+      self.assertEqual(self.system.status_data()["user"]["status"], "pending")
+      receipt.write_text(json.dumps({"operation_id": self.attempts()["id"], "status": "failed", "scope": "sync"}))
+      data = self.system.status_data()
+      self.assertEqual(data["user"]["status"], "failed")
+      self.assertEqual(data["activation"]["status"], "ok")
+      self.assertEqual(data["locks"], ["theme Nord"])
+      self.assertEqual(data["next"], "umami user-sync")
+      out = io.StringIO()
+      with contextlib.redirect_stdout(out): self.system.status()
+      self.assertIn("theme Nord", out.getvalue())
+      self.assertNotIn("Everything applied.", out.getvalue())
 
   def test_disable_acquires_state_lock(self):
     entered = []

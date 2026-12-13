@@ -1,8 +1,22 @@
 #!/bin/bash
-# Build one reproducible package using the contents of the current commit.
+# Build an Arch binary or a self-contained source package from one commit.
 set -euo pipefail
+umask 022
 
-root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+if (( $# == 1 )) && [[ $1 == --help || $1 == -h ]]; then
+  printf 'Usage: packaging/build [--source]\nBuild the committed Arch package or a self-contained source archive.\n'
+  exit 0
+fi
+if (( $# > 1 )) || [[ $# == 1 && $1 != --source ]]; then
+  echo "Usage: packaging/build [--source]" >&2
+  exit 2
+fi
+
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+if [[ ! -e "$root/.git" || $(git -C "$root" rev-parse --is-shallow-repository) != false ]]; then
+  echo "The package version needs a full Git checkout. Use git fetch --unshallow for a shallow clone." >&2
+  exit 1
+fi
 revision=$(git -C "$root" rev-parse --verify HEAD)
 # makepkg stores the absolute working directory in .BUILDINFO. Acquire a
 # predictable directory exclusively and never reuse an interrupted build.
@@ -18,32 +32,44 @@ export SOURCE_DATE_EPOCH=$epoch
 if [[ -n $(git -C "$root" status --porcelain) ]]; then
   printf 'Building %s. Uncommitted files are excluded.\n' "$revision" >&2
 fi
-git -C "$root" show "$revision:packaging/arch/PKGBUILD" > "$work/PKGBUILD"
-git -C "$root" show "$revision:packaging/arch/umami.install" > "$work/umami.install"
+src="$work/umami"
+mkdir "$src"
+git -C "$root" show "$revision:packaging/arch/PKGBUILD" > "$src/PKGBUILD"
+git -C "$root" show "$revision:packaging/arch/umami.install" > "$src/umami.install"
 version=$(git -C "$root" show "$revision:umami/build.py" | sed -n 's/^VERSION = "\([^"]*\)"$/\1/p')
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid version in umami/build.py" >&2; exit 1; }
+grep -qxF "pkgver=$version" "$src/PKGBUILD" || { echo "PKGBUILD and umami/build.py versions differ" >&2; exit 1; }
 ver="$version.r$count.g${revision:0:12}"
-archive="$work/umami-$ver.tar.gz"
-git -C "$root" archive --format=tar.gz --prefix="umami-$ver/" -o "$archive" "$revision"
+archive="$src/umami-$ver.tar.gz"
+git -C "$root" -c tar.umask=0022 archive --format=tar.gz --prefix="umami-$ver/" -o "$archive" "$revision"
 digest=$(sha256sum "$archive" | cut -d' ' -f1)
 sed -i -e "s/^pkgver=.*/pkgver=$ver/" -e "s/^_revision=.*/_revision=$revision/" \
-  -e "s/^sha256sums=.*/sha256sums=('$digest')/" "$work/PKGBUILD"
-(
-  cd "$work"
+  -e "s/^sha256sums=.*/sha256sums=('$digest')/" "$src/PKGBUILD"
+cd "$src"
+if [[ ${1:-} == --source ]]; then
+  makepkg --printsrcinfo > .SRCINFO
+  rel=$(awk '$1 == "pkgrel" {print $3}' .SRCINFO)
+  [[ $rel =~ ^[0-9]+$ ]] || { echo "Invalid package release" >&2; exit 1; }
+  output="$work/umami-$ver-$rel.src.tar.gz"
+  # Normalize the outer archive as well as the files from git archive.
+  tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$epoch" \
+    -C "$work" -cf - umami | gzip -n > "$output"
+else
   export PKGDEST="$work"
   makepkg --nodeps --noconfirm --cleanbuild >&2
   makepkg --packagelist > "$work/outputs"
-)
-mapfile -t outputs < "$work/outputs"
-[[ ${#outputs[@]} == 1 && -f ${outputs[0]} ]] || { echo "Expected one Umami package" >&2; exit 1; }
-dest="$root/packaging/out/${outputs[0]##*/}"
+  mapfile -t outputs < "$work/outputs"
+  [[ ${#outputs[@]} == 1 && -f ${outputs[0]} ]] || { echo "Expected one Umami package" >&2; exit 1; }
+  output=${outputs[0]}
+fi
+dest="$root/packaging/out/${output##*/}"
 mkdir -p "$root/packaging/out"
 if [[ -e $dest || -L $dest ]]; then
-  if [[ ! -f $dest || -L $dest ]] || ! cmp -s "${outputs[0]}" "$dest"; then
+  if [[ ! -f $dest || -L $dest ]] || ! cmp -s "$output" "$dest"; then
     echo "A different archive already exists at $dest. Keep it separately before rebuilding." >&2
     exit 1
   fi
 else
-  install -m 0644 "${outputs[0]}" "$dest"
+  install -m 0644 "$output" "$dest"
 fi
 printf '%s\n' "$dest"

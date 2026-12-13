@@ -1,14 +1,33 @@
 # Release checks
 
-Build from the intended commit. The version includes the revision count and short Git hash. The installed `BUILD` file contains the complete revision. A new commit produces a distinct package filename. The build warns about uncommitted edits and excludes them.
+Use a full Git checkout. The release tag is `v` followed by the version in `umami/build.py`. The Arch package keeps the commit count and short hash in its version, so pacman can order successive builds of the same release. The installed `BUILD` file contains the complete revision. Keep the version in `packaging/arch/PKGBUILD` synchronized with the Python version string.
+
+## Rebuild the source package
+
+Download the `.src.tar.gz` asset and `SHA256SUMS` into a new directory. This Arch source package includes the prepared PKGBUILD, install script, source metadata and an archive of the exact commit. GitHub's automatic source downloads contain the repository files and lack the full Git history needed by `packaging/build`.
+
+With Arch's `base-devel` installed, run these commands as a regular user in that directory.
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS &&
+  bsdtar -xf ./umami-*.src.tar.gz &&
+  cd umami &&
+  makepkg --verifysource &&
+  makepkg
+```
+
+Check the resulting package with `pacman -Qip ./umami-*-any.pkg.tar.zst`. On Omarchy, install it with `sudo pacman -U ./umami-*-any.pkg.tar.zst`. This does not select a flavor.
 
 ## Package and interpreters
 
 ```sh
-git status --short
-git diff --check
+test -z "$(git status --porcelain)"
+git diff --check origin/main...HEAD
 shellcheck install.sh uninstall.sh packaging/build packaging/verify
+shellcheck -s bash packaging/arch/umami.install
 ruff check --select F umami tests bin/umami packaging/compatibility
+src=$(packaging/build --source)
+test "$(packaging/build --source)" = "$src"
 pkg=$(packaging/build)
 test "$(packaging/build)" = "$pkg"
 packaging/verify "$pkg" python3.11 python3.12 python3.13 python3.14
@@ -16,9 +35,17 @@ packaging/verify "$pkg" python3.11 python3.12 python3.13 python3.14
 
 Give `packaging/verify` explicit interpreter paths if needed. With no interpreter arguments it uses `python3`. It extracts the archive into a temporary directory, checks the stamp and installed files, then runs the matching revision's tests against the extracted modules. It runs `namcap` when available. Investigate errors and review dependency warnings. Umami shells out to Git and expects an Omarchy installation.
 
-The second build compares the archive byte for byte and leaves an existing package alone. Use the same build environment and temporary directory root. Arch records the working directory, installed packages and tool versions in the archive. Each revision uses a private staging directory under `TMPDIR` or `/tmp`. If it already exists, check for an active build before moving an interrupted one aside.
+The build excludes uncommitted edits. The second build compares the archive byte for byte and leaves an existing package alone. Use the same build environment and temporary directory root. Each revision uses a private staging directory under `TMPDIR` or `/tmp`. If it already exists, check for an active build before moving an interrupted one aside.
 
 Keep the previous verified archive and the candidate in separate files. Check the previous package's version with `pacman -Qp` and compare its extracted files against your working installation. Equal version numbers alone are insufficient for older builds. Record both SHA-256 hashes. Test the downgrade in the disposable guest.
+
+## Prepare downloads
+
+1. Build the public binary from the source package in a clean Arch build environment. Arch records the working directory, packager and every installed package in `.BUILDINFO`. A personal workstation build includes that workstation's inventory.
+2. Extract the source package twice in fresh environments. In each, set `SOURCE_DATE_EPOCH` to the release commit's Unix timestamp from `git show -s --format=%ct HEAD`. Use the same build path, tools and makepkg configuration. For a build environment without Omarchy, use `makepkg --nodeps`. Check dependencies during installation in the guest.
+3. Compare both archives with `cmp`. Inspect `bsdtar -xOf "$pkg" .BUILDINFO` and `pacman -Qip "$pkg"`. Set `pkg` to the public binary for the interpreter checks above, the matrix and the desktop test below.
+4. Stage only the verified binary and the matching source package in an empty downloads directory. Run `sha256sum umami-*-any.pkg.tar.zst umami-*.src.tar.gz > SHA256SUMS` there, then `sha256sum --check SHA256SUMS`. Keep local recipes, rollback archives and test logs separate.
+5. Check that the tag, package stamp, source commit and release notes agree. If merging changes the release commit, rebuild and repeat verification before publishing.
 
 ## Preview parity
 
@@ -49,6 +76,13 @@ type = "lua.set"
 path = "animations.enabled"
 value = false
 required = true
+
+[[transform]]
+id = "inner-gap"
+type = "lua.set"
+path = "general.gaps_in"
+value = 3
+required = true
 GROUP
 cat > ~/suite/quiet/recipe.toml <<'FIRST'
 [flavor]
@@ -71,7 +105,7 @@ umami check --all --collection ~/suite --strict
 sudo umami flavor ~/suite/quiet
 ```
 
-3. Reboot into the flavor. Confirm both paths in `umami status` point to the composed tree. Verify `hyprctl getoption animations:enabled` is false and `hyprctl configerrors` is empty.
+3. Reboot into the flavor. Confirm both paths in `umami status` point to the composed tree. Verify `hyprctl getoption animations:enabled` is false, `hyprctl getoption general:gaps_in` reports 3 and `hyprctl configerrors` is empty. Software rendering may already disable animations on stock.
 4. Run `umami plan ~/suite/second --against active --diff` and `sudo umami flavor ~/suite/second`. Wait for the matching user receipt. Verify `hyprctl getoption general:gaps_out` reports 6 without a reboot. A requested refresh alone is insufficient.
 5. Run `omarchy update -y` and record the old and new package versions, hook result and migration output. Verify the active report matches `/var/lib/umami/tree/.flavor/report.json` and the new base. Reboot as directed by the update. Verify the same settings and the current user's receipt.
 6. In this disposable guest, save the installed recipe outside `/etc/umami`. Add a deliberately missing required change to the installed recipe.

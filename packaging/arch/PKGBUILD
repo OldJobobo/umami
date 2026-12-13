@@ -10,7 +10,7 @@ arch=(any)
 options=(!debug !strip)
 url="https://github.com/OldJobobo/umami"
 license=(MIT)
-depends=(omarchy python git)
+depends=(omarchy 'python>=3.11' git)
 install=umami.install
 source=("$pkgname-$pkgver.tar.gz")
 sha256sums=(generated-by-packaging-build)
@@ -34,7 +34,7 @@ package() {
     install -d "$pkgdir/usr/share/umami/flavors/$flavor"
     cp -r --no-preserve=ownership "examples/$flavor/." "$pkgdir/usr/share/umami/flavors/$flavor/"
   done
-  install -Dm644 README.md "$pkgdir/usr/share/doc/umami/README.md"
+  install -Dm644 -t "$pkgdir/usr/share/doc/umami" README.md CHANGELOG.md
   install -Dm644 -t "$pkgdir/usr/share/doc/umami/docs" docs/*.md
   ln -s ../../umami/flavors "$pkgdir/usr/share/doc/umami/examples"
 }

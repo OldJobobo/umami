@@ -1,12 +1,14 @@
 # Umami Flavors
 
-Make Omarchy your own without forking it. A flavor is a recipe of changes: settings, key bindings, bar layout, plugins, even patches to Omarchy's own files. umami applies it to stock Omarchy, and applies it again after every Omarchy update, so you keep getting upstream's fixes and features with your changes on top.
+Keep your desktop changes through Omarchy updates. A flavor is a recipe for settings, key bindings, bar layout, plugins and patches to Omarchy's own files. Umami applies your recipe to a separate copy of stock Omarchy and rebuilds that copy when Omarchy updates.
 
-Each change targets something by meaning, such as a setting's path, a key chord or a line of code, and checks that it is still there. When an update moves something a change depends on, umami skips that one change, tells you, and applies the rest.
+Each change checks for a setting, key chord or line of code before editing it. If an optional change no longer fits, Umami skips it and tells you why. If a required change fails during an update, the current session keeps its files and Umami tries to select stock for the next boot.
 
-Umami is an unofficial Omarchy add-on. It needs Python 3.11 or newer. You can try it directly from this checkout before installing anything.
+Umami is an unofficial Omarchy add-on. It needs Omarchy, Git and Python 3.11 or newer. [Read the 0.2.0 changes and upgrade notes](CHANGELOG.md).
 
 ## First preview
+
+From a checkout, try the bundled recipes without installing anything. With the package installed, use `umami` in place of `bin/umami`.
 
 ```sh
 bin/umami plan zen
@@ -16,18 +18,40 @@ bin/umami check --all
 
 A preview builds in a temporary directory. It checks the recipe against the installed Omarchy files and looks up installed packages. It leaves your desktop, user preferences and package database alone. A successful preview can still require packages, plugin consent or a live Hyprland check.
 
-## Install
+## Install or upgrade
 
-Build the committed revision on Arch with `makepkg`. The build prints the path to its one package on standard output. Keep your prior package for rollback.
+Keep the previous package for rollback. Installing the package alone leaves your current flavor in place.
+
+### From a release
+
+Download the Arch package ending in `-any.pkg.tar.zst` and `SHA256SUMS` from the same [release](https://github.com/OldJobobo/umami/releases). Put only those two files in a new directory and run the following there.
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS &&
+  sudo pacman -U ./umami-*-any.pkg.tar.zst
+```
+
+### From Git
+
+Build from a full Git clone on Arch with `base-devel`. The build uses the current commit and prints the path to the archive. For a source package download, follow the [source package instructions](docs/release.md#rebuild-the-source-package).
 
 ```sh
 pkg=$(packaging/build) &&
   packaging/verify "$pkg" &&
   sudo pacman -U "$pkg"
-umami --version
-umami plan zen
-sudo umami flavor zen
 ```
+
+### After installation
+
+```sh
+umami --version
+umami status
+umami check --all
+```
+
+To try Zen, inspect `umami plan zen --diff` first. Run `sudo umami flavor zen` only when you want to switch. Review recipes that run code as carefully as a package you would install.
+
+If Omarchy is dev-linked, run `omarchy dev unlink` before switching.
 
 Reboot when moving from stock Omarchy to a flavor. Between active flavors, Umami requests a live reload. Run `umami status` from the desktop to check that Hyprland, the shell and your user settings finished. A separate user prompt handles plugins and suites.
 
@@ -40,8 +64,6 @@ Reboot when moving from stock Omarchy to a flavor. Between active flavors, Umami
 - To uninstall Umami itself, finish removal and any user cleanup first, then run `sudo pacman -R umami`. Preserve any remaining undo records until you have verified the result.
 
 Before switching or removing, Umami requests a Snapper snapshot. Check the reported subvolume and number. A snapshot of `/` may leave a separate home subvolume untouched. If the snapshot was unavailable, Umami reports that outcome. The undo records only cover changes Umami recorded.
-
-If Omarchy is dev-linked, run `omarchy dev unlink` before switching.
 
 ## Flavors that come with it
 

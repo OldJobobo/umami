@@ -101,6 +101,8 @@ def main(argv=None) -> int:
        (*common, flag("--full", help="stage the entire stock tree for comparison"), flag("--files", help="list files that differ from stock"),
         (("--against",), {"choices": ("stock", "active"), "default": "stock", "help": "compare files against stock or the active flavor"}),
         flag("--diff", help="show the unified file diff"), (("--keep",), {"metavar": "DIR", "help": "keep a copy of the composed tree"}))),
+      ("export", "copy a flavor with its shared groups into a new directory", lambda args: system.export(args.flavor, Path(args.out)),
+       ((("flavor",), {"help": "flavor name or directory"}), (("--out",), {"required": True, "help": "new flavor directory"}))),
       ("flavor", "[root] install, compose, and enable a flavor", lambda args: system.flavor(args.flavor, assume_yes=args.yes),
        ((("flavor",), {"help": "flavor name or directory containing recipe.toml"}),
         flag("--yes", help="remove dropped stock apps without asking"))),

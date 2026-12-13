@@ -28,6 +28,7 @@ class Transform:
   options: dict
   locked: bool = False
   over_theme: bool = False
+  origin: str = "recipe.toml"
   def get(self, key, default=None): return self.options.get(key, default)
 @dataclass
 class Recipe:
@@ -44,11 +45,19 @@ class Recipe:
   system: dict = field(default_factory=dict)
   code: bool = False
   code_transforms: list = field(default_factory=list)
+  groups: dict = field(default_factory=dict)
+  plugin_origins: dict = field(default_factory=dict)
   @property
   def root(self) -> Path: return self.path.parent
   def resolve_source(self, source: str, transform=None) -> Path:
-    resolved = (self.root / source).resolve()
-    require(resolved.is_relative_to(self.root.resolve()), f"source escapes the recipe directory: {source}")
+    root = self.groups.get(transform.origin, self.path).parent if transform else self.root
+    resolved = (root / source).resolve()
+    require(not Path(source).is_absolute() and resolved.is_relative_to(root.resolve()), f"source escapes the recipe directory: {source}")
+    if resolved.is_dir():
+      for folder, dirs, files in os.walk(resolved):
+        for entry in dirs + files:
+          item = Path(folder) / entry
+          require(not item.is_symlink() or item.resolve().is_relative_to(resolved), f"link escapes {source}: {item}")
     return resolved
 _all_list = lambda val, pred: isinstance(val, list) and all(pred(x) for x in val)
 def require(ok, message: str):
@@ -147,32 +156,86 @@ def _check_plugins(raw_list) -> tuple[list, set]:
             f'{where} ({pid}): setup/teardown is a script inside the plugin, and teardown needs setup')
     plugins.append(dict(raw))
   return plugins, seen
-def load(path) -> Recipe:
-  path = Path(path).resolve()
-  try: data = tomllib.loads(path.read_text())
+def _read(path):
+  try: return tomllib.loads(path.read_text())
   except (OSError, ValueError) as error: raise RecipeError(f"cannot read recipe {path}: {error}") from error
+def group_paths(path, root, *, collection=True, meta=None):
+  if meta is None: meta = _read(path).get("flavor", {})
+  require(isinstance(meta, dict), "[flavor] must be a table")
+  names = meta.get("include", [])
+  require(_all_list(names, lambda name: _match(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", name)) and len(names) == len(set(names)),
+          "[flavor] include must list distinct group names, without paths")
+  groups = {}
+  for name in names:
+    origin = f"shared/{name}/recipe.toml"
+    file = root / origin
+    if collection and not (root / "shared").exists(): file = root.parent / origin
+    require(file.resolve() == file and file.is_file(), f"missing or linked group {origin} for {path}")
+    groups[origin] = file
+  return groups
+def _changes(recipe, data, meta, collection):
+  recipe.groups = group_paths(recipe.path, recipe.root, collection=collection, meta=meta)
+  excluded = meta.get("exclude", [])
+  require(_all_list(excluded, plain_text) and len(excluded) == len(set(excluded)), "[flavor] exclude must list distinct group:id entries")
+  skip, targets, seen, plugins = set(excluded), {}, set(), []
+  for origin, file in [*recipe.groups.items(), ("recipe.toml", recipe.path)]:
+    shared = origin in recipe.groups
+    section = _read(file) if shared else data
+    if shared: _check_keys(section, {"transform", "plugin"}, origin)
+    group = file.parent.name
+    for where, raw in _iter_tables(section.get("transform", []), "transform"):
+      where = f"{origin} {where}" if shared else where
+      token = f"{group}:{raw.get('id')}"
+      if shared and token in skip:
+        skip.remove(token)
+        continue
+      item = _check_transform(where, raw, seen)
+      item.origin = origin
+      target = None
+      if item.type == "lua.set": target = ("setting", item.get("path"))
+      if item.type.startswith("bind."): target = ("binding", lua.normalize_keys(item.get("keys")))
+      if target:
+        previous = targets.setdefault(target, item)
+        require(previous.origin == origin, f"{origin} ({item.id}) conflicts with {previous.origin} ({previous.id}) on {target[1]}. "
+                f"Exclude {Path(previous.origin).parent.name}:{previous.id} to replace it.")
+      recipe.transforms.append(item)
+      if reason := tiers.code_reason(item.type, item.options): recipe.code_transforms.append((item.id, reason))
+    for where, raw in _iter_tables(section.get("plugin", []), "plugin"):
+      pid = raw.get("id")
+      token = f"{group}:plugin:{pid}"
+      if shared and token in skip:
+        skip.remove(token)
+        continue
+      if isinstance(pid, str):
+        if prior := recipe.plugin_origins.get(pid):
+          raise RecipeError(f"{origin} {where}: bad or duplicate plugin id {pid!r} already pinned in {prior}. Select one pin.")
+        recipe.plugin_origins[pid] = origin
+      plugins.append(raw)
+  require(not skip, f"[flavor] unknown exclusion: {', '.join(sorted(skip))}")
+  return _check_plugins(plugins)
+def load(path, *, collection=True) -> Recipe:
+  path = Path(path).resolve()
+  data = _read(path)
   _check_keys(data, {"flavor", "transform", "defaults", "locked", "plugin", "package", "suite", "system"}, str(path))
   meta = data.get("flavor", {})
   require(isinstance(meta, dict), "[flavor] must be a table")
-  _check_keys(meta, {"name", "code", "omarchy"}, "[flavor]")
+  _check_keys(meta, {"name", "code", "omarchy", "include", "exclude"}, "[flavor]")
   require("omarchy" not in meta or plain_text(meta["omarchy"]), "[flavor] omarchy must be a version string")
   require(isinstance(meta, dict) and meta.get("name") and plain_text(meta["name"]), "[flavor] name must be one line of text")
   require(isinstance(code := meta.get("code", False), bool), "[flavor] code must be true or false")
-  recipe, seen = Recipe(name=meta["name"], path=path, omarchy=meta.get("omarchy", ""), code=code), set()
-  for where, raw in _iter_tables(data.get("transform", []), "transform"):
-    recipe.transforms.append(transform := _check_transform(where, raw, seen))
-    if reason := tiers.code_reason(transform.type, transform.options): recipe.code_transforms.append((transform.id, reason))
+  recipe = Recipe(name=meta["name"], path=path, omarchy=meta.get("omarchy", ""), code=code)
+  recipe.plugins, seen_plugins = _changes(recipe, data, meta, collection)
   recipe.defaults, recipe.locked = check_user_table("defaults", data.get("defaults", {})), check_user_table("locked", data.get("locked", {}))
   if overlap := set(recipe.defaults) & set(recipe.locked): raise RecipeError(f"keys in both [defaults] and [locked]: {', '.join(sorted(overlap))}")
   for bg in (table["background"] for table in (recipe.defaults, recipe.locked) if "background" in table):
     parts = Path(os.path.normpath(bg)).parts
-    require(parts and parts[0] not in RESERVED_BG and parts[0] != "..", f"background {bg!r} collides with reserved metadata files")
+    require(parts and parts[0] not in RESERVED_BG and parts[0] != ".." and not (recipe.groups and parts[0] == "shared"),
+            f"background {bg!r} collides with reserved metadata files")
     require(recipe.resolve_source(bg).is_file(), f"background {bg} is not a file in the recipe's directory")
   if (recipe.defaults.get("apps") or {}).get("tuis"): recipe.code_transforms.append(("defaults.apps.tuis", "adds a TUI launcher that runs a shell command"))
   if recipe.code_transforms and not code:
     reasons = "; ".join(f"{tid} {reason}" for tid, reason in recipe.code_transforms)
     raise RecipeError(f"these transforms run code: {reasons}. A flavor that runs code is trusted like a package; add code = true to [flavor] to allow it")
-  recipe.plugins, seen_plugins = _check_plugins(data.get("plugin", []))
   checked = check_packages(data.get("package", []))
   recipe.packages, recipe.drops = [pkg for pkg in checked if not pkg.get("remove")], [pkg["name"] for pkg in checked if pkg.get("remove")]
   recipe.suites = check_suites(data.get("suite", []), {pkg["name"] for pkg in recipe.packages}, seen_plugins)

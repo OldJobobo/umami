@@ -1,10 +1,10 @@
-import calendar, contextlib, csv, ctypes, datetime, functools, io, json, os, pwd, re, shlex, shutil, subprocess, time
+import calendar, contextlib, csv, ctypes, datetime, functools, io, json, os, pwd, re, shlex, shutil, subprocess, tempfile, time
 from pathlib import Path
 from . import build, ui
 from .host import Machine
 from .journal import Operation, Publication, fingerprint, sibling
 from .compose import Composer
-from .recipe import UmamiError, load
+from .recipe import UmamiError, group_paths, load
 STOCK, RECIPE, STATE, PACMAN_LOG, PROC, EXAMPLES = map(
     Path, ("/usr/share/omarchy", "/etc/umami/recipe.toml", "/var/lib/umami", "/var/log/pacman.log", "/proc", "/usr/share/umami/flavors"))
 TREE, REPORT, PACKAGES, REMOVED, SYSTEM, DROPPED = (STATE / n for n in ("tree", "report.json", "packages.json", "removed", "system.json", "dropped.json"))
@@ -121,11 +121,11 @@ def _compose(recipe=None) -> tuple[dict, Path]:
   if old.exists() and not TREE.exists(): old.rename(TREE)
   if old.exists(): raise UmamiError(f"Unexpected backup at {old}. Check it before recomposing.")
   if new.exists(): shutil.rmtree(new)
-  try: report = Composer(recipe or load(RECIPE), STOCK, new).run()
+  try: report = Composer(recipe or load(RECIPE, collection=False), STOCK, new).run()
   except Exception as error:
     name = recipe.name if recipe else ""
     if not name:
-      with contextlib.suppress(UmamiError, OSError): name = load(RECIPE).name
+      with contextlib.suppress(UmamiError, OSError): name = load(RECIPE, collection=False).name
     report = {"flavor": name or "?", "status": "failed", "error": f"{type(error).__name__}: {error}"[:500], "blocking": [],
               "transforms": [], "code": [], "builtin": [], "source": str(STOCK), "composed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
   return {**report, "package": package_version()}, new
@@ -260,35 +260,56 @@ def find_flavor(flavor: str, dirs: list[Path] | None = None) -> Path:
   if found := next((d / flavor for d in dirs if (d / flavor / "recipe.toml").is_file()), None): return found
   names = sorted({p.name for d in dirs if d.is_dir() for p in d.iterdir() if (p / "recipe.toml").is_file()})
   raise UmamiError(f"no flavor {flavor!r}" + (f". Try: {', '.join(names)}" if names else ""))
-def _stage_recipe_dir(source: Path, staged: Path):
+def _stage_recipe_dir(source: Path, staged: Path, *, owned=True):
   root = source.resolve()
+  if staged.resolve().is_relative_to(root) or root.is_relative_to(staged.resolve()):
+    raise UmamiError("Recipe and staging directory must be separate.")
   if staged.is_symlink(): staged.unlink()
   elif staged.exists(): shutil.rmtree(staged)
-  def copy_dir(src_dir: Path, dst_dir: Path, seen: set[Path]):
+  def copy_dir(src_dir: Path, dst_dir: Path, seen: set[Path], boundary: Path):
     if (real := src_dir.resolve()) in seen: raise UmamiError(f"recipe symlink loop at {src_dir}")
     seen.add(real)
     dst_dir.mkdir(parents=True, exist_ok=True)
-    os.chown(dst_dir, 0, 0)
+    if owned: os.chown(dst_dir, 0, 0)
     dst_dir.chmod(0o755)
     for item in sorted(src_dir.iterdir()):
       if item.name == ".git": continue
       src, dst = item, dst_dir / item.name
-      if src.is_symlink() and not (src := src.resolve()).is_relative_to(root):
+      if src.is_symlink() and not (src := src.resolve()).is_relative_to(boundary):
         raise UmamiError(f"recipe symlink {item.name} escapes {source}")
-      if src.is_dir(): copy_dir(src, dst, seen)
+      if src.is_dir(): copy_dir(src, dst, seen, boundary)
       elif src.is_file():
         try:
           handle, st = ui.open_regular(src, text=False)
           with handle, open(dst, "wb") as out: shutil.copyfileobj(handle, out)
         except OSError as err: raise UmamiError(f"unsupported recipe entry: {item}") from err
-        os.chown(dst, 0, 0)
+        if owned: os.chown(dst, 0, 0)
         dst.chmod((st.st_mode & 0o777 & ~0o022) | 0o444)
       else: raise UmamiError(f"unsupported recipe entry: {item}")
     seen.remove(real)
-  try: copy_dir(root, staged, set())
+  try:
+    copy_dir(root, staged, set(), root)
+    for origin, manifest in group_paths(staged / "recipe.toml", root).items():
+      if manifest.is_relative_to(root): continue
+      if staged.resolve().is_relative_to(manifest.parent): raise UmamiError("Cannot stage inside a shared group.")
+      copy_dir(manifest.parent, (staged / origin).parent, set(), manifest.parent)
   except BaseException:
     shutil.rmtree(staged, ignore_errors=True)
     raise
+def export(flavor: str, target: Path):
+  source = find_flavor(flavor).resolve()
+  if target.is_symlink() or target.exists(): raise UmamiError(f"{target} already exists. Choose a new directory.")
+  if target.resolve().is_relative_to(source): raise UmamiError("Export outside the recipe directory.")
+  with tempfile.TemporaryDirectory(prefix=".umami-", dir=target.parent) as scratch:
+    bundle = Path(scratch) / "flavor"
+    _stage_recipe_dir(source, bundle, owned=False)
+    recipe = load(bundle / "recipe.toml", collection=False)
+    for item in recipe.transforms:
+      for name in item.get("sources", [item.get("source")] if item.get("source") else []):
+        if not recipe.resolve_source(name, item).exists(): raise UmamiError(f"{item.origin} ({item.id}): missing {name}")
+    bundle.rename(target)
+  ui.say(f"Exported {recipe.name} to {target}")
+  return 0
 def _refresh_session(op):
   session = hypr_session()
   if session:
@@ -326,7 +347,7 @@ def flavor(flavor: str, assume_yes: bool = False) -> int:
   op = Operation.start(STATE, "flavor", source.name, build.identity(), source=str(source.resolve()))
   try:
     _stage_recipe_dir(source, staged)
-    recipe = load(staged / "recipe.toml")
+    recipe = load(staged / "recipe.toml", collection=False)
     _check_static_system(recipe.system)
     op.done(flavor=recipe.name, recipe_sha256=fingerprint(staged), base=_base())
     ui.say(f"Flavor {recipe.name}, " + ("runs code, trusted like a package" if recipe.code else "declarative: nothing in it runs as written"))
@@ -500,7 +521,7 @@ def add_to_groups(system: dict, record: dict) -> list:
 @locked
 def system_sync() -> int:
   if RECIPE.is_file():
-    for line in Machine().apply(load(RECIPE).system, groups_only=True): print(line.strip())
+    for line in Machine().apply(load(RECIPE, collection=False).system, groups_only=True): print(line.strip())
   return 0
 def apply_system(system: dict) -> list: return Machine().apply(system)
 def hypr_session():
@@ -608,7 +629,7 @@ def _remove_host(op, assume_yes):
 @locked
 def remove(assume_yes: bool = False) -> int:
   cleaned = clean_removed_tree()
-  try: name = load(RECIPE).name if RECIPE.is_file() else ""
+  try: name = load(RECIPE, collection=False).name if RECIPE.is_file() else ""
   except UmamiError: name = ui.read_json(REPORT, {}).get("flavor") or "the flavor"
   last = ui.read_ledger(STATE / "activation.json", {})
   pending = last.get("action") == "remove" and last.get("status") in ("failed", "running")
@@ -724,7 +745,7 @@ def _recovery_plan():
       return manual("The recipe, Umami or Omarchy changed since the switch.", f"umami plan {RECIPE}")
     if configured_path() != str(TREE) or ui.read_ledger(TREE / ".flavor/report.json", {}) != report or fingerprint(TREE) != active.get("tree_sha256"):
       return manual("The boot target or tree report changed independently. Left it alone.")
-    steps, recipe = [], load(RECIPE)
+    steps, recipe = [], load(RECIPE, collection=False)
     if active["steps"].get("system") != "ok":
       path = STATE / "system-plan.json"
       if path.is_file() and not os.access(path, os.R_OK): return manual("Inspecting system changes needs root access.", "sudo umami repair --dry-run")
@@ -757,7 +778,7 @@ def _run_repair(plan):
     _publication(op.data["action"]).discard()
     if op.data["action"] == "recompose": op.finish()
   elif plan["action"] == "resume":
-    try: _activate_host(op, load(RECIPE))
+    try: _activate_host(op, load(RECIPE, collection=False))
     except BaseException as error:
       op.fail(error)
       raise

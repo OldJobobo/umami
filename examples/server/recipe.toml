@@ -42,6 +42,7 @@
 
 [flavor]
 name = "server"
+include = ["reduced-effects"]
 
 # The machine around Omarchy. Recorded when the flavor is installed, and put
 # back by umami remove.
@@ -199,26 +200,6 @@ note = "Chat, on older installs."
 name = "typora"
 remove = true
 note = "Markdown editor, on older installs."
-
-# ------------------------------------------------------------------ quiet
-
-[[transform]]
-id = "no-animations"
-type = "lua.set"
-path = "animations.enabled"
-value = false
-
-[[transform]]
-id = "no-blur"
-type = "lua.set"
-path = "decoration.blur.enabled"
-value = false
-
-[[transform]]
-id = "no-shadows"
-type = "lua.set"
-path = "decoration.shadow.enabled"
-value = false
 
 # ------------------------------------------------------- server keys
 

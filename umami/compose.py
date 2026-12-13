@@ -38,6 +38,8 @@ class Result:
   locked: bool = False
   over_theme: bool = False
   what: str = ""
+  origin: str = "recipe.toml"
+  matched: str = ""
 def describe(transform) -> str:
   opts = transform.options
   short = lambda val, limit=48: val if len(val) <= limit else val[:limit - 1] + "…"
@@ -78,8 +80,8 @@ class Composer:
     require(path.is_relative_to(self.dest) and path != self.dest, f"path escapes the tree: {relative}")
     return path
   def rel(self, path: Path) -> str: return str(path.relative_to(self.dest))
-  def resolve_file(self, name: str) -> Path:
-    source = self.recipe.resolve_source(name)
+  def resolve_file(self, name: str, transform) -> Path:
+    source = self.recipe.resolve_source(name, transform)
     require(source.is_file(), f"source not found: {name}")
     return source
   def command(self, name: str) -> Path:
@@ -93,7 +95,7 @@ class Composer:
       result.status = "drift"
       result.warnings.append(f"{self.rel(path)} changed upstream (sha256 {actual[:12]}, recipe expects {expected[:12]})")
   def t_file_add(self, transform, result):
-    target, source = self.inside(transform.get("path")), self.resolve_file(transform.get("source"))
+    target, source = self.inside(transform.get("path")), self.resolve_file(transform.get("source"), transform)
     if (self.source / self.rel(target)).is_file(): self.check_upstream_hash(target, transform.get("upstream_sha256"), result)
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(source, target)
@@ -118,18 +120,19 @@ class Composer:
     base = ["git", "apply", f"-p{int(transform.get('strip', 1))}", "--whitespace=nowarn"]
     git_apply = lambda args, check=False: subprocess.run(base + args, cwd=self.dest, env=env, capture_output=True, text=True, check=check)
     for name in names:
-      src = str(self.resolve_file(name))
+      src = str(self.resolve_file(name, transform))
       if (check := git_apply(["--check", src])).returncode != 0:
         reasons.append(f"{name}: {next((line for line in check.stderr.splitlines() if line.startswith('error:')), check.stderr.strip()).removeprefix('error: ')}")
         continue
       stat = git_apply(["--numstat", "-z", src], check=True)
       git_apply([src], check=True)
       result.changed.extend(entry.split("\t", 2)[-1] for entry in stat.stdout.split("\0") if entry.strip())
+      result.matched = name
       if len(names) > 1: result.warnings.append(f"applied {name}")
       return
     raise Stale("no longer applies: " + "; ".join(reasons))
   def t_lua(self, transform, result):
-    code = (self.resolve_file(transform.get("source")).read_text() if "source" in transform.options else str(transform.get("code"))).strip("\n")
+    code = (self.resolve_file(transform.get("source"), transform).read_text() if "source" in transform.options else str(transform.get("code"))).strip("\n")
     require(code, "lua needs code")
     self.add_lua(transform, "lua", code, result)
   def t_plugin_hypr(self, transform, result):
@@ -204,7 +207,7 @@ class Composer:
     target.chmod(0o755)
     result.changed += [self.rel(target), self.rel(moved)]
   def t_command_replace(self, transform, result):
-    target, source = self.command(transform.get("command")), self.resolve_file(transform.get("source"))
+    target, source = self.command(transform.get("command")), self.resolve_file(transform.get("source"), transform)
     self.check_upstream_hash(target, transform.get("upstream_sha256"), result)
     shutil.copy2(source, target)
     target.chmod(0o755)
@@ -249,7 +252,7 @@ class Composer:
       if callers := self.references(pid, manifest.parent):
         result.warnings.append(f"{pid} is still referenced by: {', '.join(callers[:8])}" + (" ..." if len(callers) > 8 else ""))
   def t_shell_plugins_add(self, transform, result):
-    source = self.recipe.resolve_source(transform.get("source"))
+    source = self.recipe.resolve_source(transform.get("source"), transform)
     pid = self._read_manifest(source)["id"]
     require(pid not in self.plugin_manifests(), f"plugin {pid} already exists upstream (use shell.plugins.replace)")
     result.changed.append(self.rel(shutil.copytree(source, self.dest / FLAVOR_PLUGINS / pid)))
@@ -257,7 +260,7 @@ class Composer:
   def t_shell_plugins_replace(self, transform, result):
     pid, manifests = transform.get("plugin"), self.plugin_manifests()
     _need(pid in manifests, f"plugin {pid} no longer exists upstream")
-    source = self.recipe.resolve_source(transform.get("source"))
+    source = self.recipe.resolve_source(transform.get("source"), transform)
     require((data := self._read_manifest(source))["id"] == pid, f"replacement manifest id is {data['id']!r}, expected {pid!r}")
     target, old_manifest = self.dest / FLAVOR_PLUGINS / pid, manifests[pid]
     require(not target.exists(), f"plugin {pid} was already replaced by another transform")
@@ -266,7 +269,7 @@ class Composer:
     shutil.copytree(source, target)
     result.changed += [self.rel(old_manifest), self.rel(target)]
   def t_shell(self, transform, result):
-    source = self.recipe.resolve_source(transform.get("source"))
+    source = self.recipe.resolve_source(transform.get("source"), transform)
     require((source / "shell.qml").is_file(), f"{transform.get('source')} has no shell.qml")
     self._record_ipc_gaps(self.dest / "shell", source, result, lambda count, shown: f"replacement shell does not answer {count} IPC calls: {shown}", limit=12)
     shutil.rmtree(self.dest / "shell")
@@ -336,7 +339,8 @@ class Composer:
     if self.selection: self.selection.stage(self.source, self.dest)
     else: copy_tree(self.source, self.dest)
     for transform in self.recipe.transforms:
-      result = Result(transform.id, transform.type, transform.required, locked=transform.locked, over_theme=transform.over_theme, what=describe(transform))
+      result = Result(transform.id, transform.type, transform.required, locked=transform.locked, over_theme=transform.over_theme, what=describe(transform),
+                      origin=transform.origin)
       try: getattr(self, "t_" + transform.type.replace(".", "_"))(transform, result)
       except Stale as error: result.status, result.detail = "stale", str(error)
       except (RecipeError, OSError, ValueError) as error: result.status, result.detail = "failed", str(error)
@@ -347,6 +351,7 @@ class Composer:
     builtin, blocking = self.builtin_patches(), [res for res in self.results if res.required and res.status in ("stale", "failed")]
     status = "failed" if blocking else ("degraded" if any(res.status != "applied" for res in self.results) else "ok")
     report = {
+        "groups": list(self.recipe.groups), "plugin_origins": self.recipe.plugin_origins,
         "flavor": self.recipe.name, "code": [f"{tid}: {r}" for tid, r in self.recipe.code_transforms], "recipe": str(self.recipe.path), "source": str(self.source),
         "source_version": (self.source / "version").read_text().strip() if (self.source / "version").is_file() else "", "status": status, "builtin": builtin,
         "composed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"), "blocking": [r.id for r in blocking],
@@ -358,7 +363,8 @@ class Composer:
     report_dir = self.dest / REPORT_DIR
     (report_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     bgs = [(self.recipe.resolve_source(bg), report_dir / bg) for t in (self.recipe.defaults, self.recipe.locked) if (bg := t.get("background"))]
-    for src, dst in [(self.recipe.path, report_dir / "recipe.toml"), *bgs]:
+    manifests = [(path, report_dir / origin) for origin, path in self.recipe.groups.items()]
+    for src, dst in [(self.recipe.path, report_dir / "recipe.toml"), *manifests, *bgs]:
       dst.parent.mkdir(parents=True, exist_ok=True)
       shutil.copyfile(src, dst)
       dst.chmod(0o644)

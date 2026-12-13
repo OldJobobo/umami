@@ -1,0 +1,17 @@
+[[transform]]
+id = "no-animations"
+type = "lua.set"
+path = "animations.enabled"
+value = false
+
+[[transform]]
+id = "no-blur"
+type = "lua.set"
+path = "decoration.blur.enabled"
+value = false
+
+[[transform]]
+id = "no-shadows"
+type = "lua.set"
+path = "decoration.shadow.enabled"
+value = false

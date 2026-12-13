@@ -31,6 +31,7 @@
 
 [flavor]
 name = "zen"
+include = ["reduced-effects"]
 
 # Applied once, at each user's first login on the flavor. Pick another theme
 # afterwards and it stays.
@@ -90,26 +91,6 @@ id = "jrmmhm.pocket"
 repo = "https://github.com/jrmmhm/omarchy-pocket"
 commit = "3002564dc4c57b52958a6fff9dcae006f138cb57"
 note = "Holds the right side of the bar behind one mark (see [defaults.bar])."
-
-# ------------------------------------------------------------------ quiet
-
-[[transform]]
-id = "no-animations"
-type = "lua.set"
-path = "animations.enabled"
-value = false
-
-[[transform]]
-id = "no-blur"
-type = "lua.set"
-path = "decoration.blur.enabled"
-value = false
-
-[[transform]]
-id = "no-shadows"
-type = "lua.set"
-path = "decoration.shadow.enabled"
-value = false
 
 [[transform]]
 id = "square-corners"

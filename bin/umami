@@ -1,9 +1,10 @@
-#!/bin/bash
-
+#!/usr/bin/python3 -IS
 # omarchy:summary=Compose a flavor recipe onto stock Omarchy
-# omarchy:args=plan|compose <recipe> [options]
+# omarchy:args=plan|check|compose|explain|status|flavor|remove|repair [options]
+import os
+import sys
 
-# Isolated mode: no user site-packages, no PYTHONPATH, no script-directory
-# imports. The package is found from this launcher's real location.
-here=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
-exec python3 -I -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); from umami.cli import main; sys.exit(main(sys.argv[1:]))' "$here/.." "$@"
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+from umami.cli import main
+
+sys.exit(main())

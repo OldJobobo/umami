@@ -1,4 +1,4 @@
-import calendar, contextlib, csv, ctypes, datetime, functools, io, json, os, pwd, re, shlex, shutil, subprocess, tempfile, time
+import contextlib, datetime, functools, io, json, os, pwd, re, shlex, shutil, subprocess, tempfile, time
 from pathlib import Path
 from . import build, ui
 from .host import Machine
@@ -38,6 +38,7 @@ def locked(command):
     with state_lock(): return command(*args, **kwargs)
   return run
 def _snapshots():
+  import csv
   found = {}
   try:
     configs = _run(["snapper", "--csvout", "list-configs"], timeout=10)
@@ -61,6 +62,7 @@ def snapshot(why: str):
     ui.say(f"No snapshot before {why}" + (f": {lines[0][:200]}" if lines else ""))
   return "unavailable" if result.returncode == 127 else "failed"
 def exchange(a: Path, b: Path) -> bool:
+  import ctypes
   try: return ctypes.CDLL(None, use_errno=True).renameat2(-100, os.fsencode(a), -100, os.fsencode(b), 2) == 0
   except (OSError, AttributeError): return False
 def _swap_dir(new: Path, target: Path):
@@ -386,6 +388,7 @@ def _pacman_field(flag: str, name: str, field: str, utc: bool = False) -> str:
   env = {**os.environ, "LC_ALL": "C", **({"TZ": "UTC"} if utc else {})}
   return next((l.split(":", 1)[1].strip() for l in _run(["pacman", flag, "--", name], env=env).stdout.splitlines() if l.startswith(field)), "")
 def _pacman_ts(text: str, utc: bool = True) -> int | None:
+  import calendar
   try: return (calendar.timegm if utc else lambda t: int(time.mktime(t)))(time.strptime(text, "%a %b %d %H:%M:%S %Y"))
   except ValueError: return None
 def installed_packages() -> dict: return {name: entry["flavor"] if isinstance(entry, dict) else entry for name, entry in package_record().items()}

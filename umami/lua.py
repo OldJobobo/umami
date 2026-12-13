@@ -27,10 +27,12 @@ def nested(path: str, value) -> dict:
 def normalize_keys(keys: str) -> str:
   parts = [part.strip().upper() for part in keys.split("+")]
   return " + ".join([*sorted(parts[:-1], key=lambda mod: (_MOD_RANK.get(mod, 9), mod)), parts[-1]])
-def scan_hypr(hypr_dir: Path) -> tuple[dict, dict, str]:
+def scan_hypr(hypr_dir: Path, paths=None) -> tuple[dict, dict, str]:
   found, syms, chunks, has_kb = {}, {}, [], (hypr_dir / "keyboard.lua").is_file()
-  for path in sorted(hypr_dir.rglob("*.lua")):
-    text, rel = path.read_text(errors="replace"), path.relative_to(hypr_dir.parent.parent)
+  root = hypr_dir.parent.parent
+  if paths is None: paths = (path.relative_to(root) for path in hypr_dir.rglob("*.lua"))
+  for rel in sorted(paths):
+    text = (root / rel).read_text(errors="replace")
     chunks.append(text)
     if has_kb: syms.update({sym.upper(): sym for sym in _KEY_CALL.findall(text)})
     key_vars = dict(_KEY_VAR.findall(text))

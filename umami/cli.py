@@ -1,6 +1,6 @@
 import argparse, json, shlex, subprocess, sys, tempfile
 from pathlib import Path
-from . import build, review, system, ui, user
+from . import build, review, system, ui
 from .compose import Composer
 from .preview import SourceIndex, changed_files as changed_files, files as files, plan_tree, unified as unified
 from .recipe import UmamiError, load
@@ -163,7 +163,11 @@ def cmd_compose(args) -> int:
     print_report(report, verbose=args.verbose)
     ui.say(f"Composed into {args.out}")
   return review.exit_code(report, args.strict)
+def _refresh(args):
+  from . import user
+  return user.refresh(args.operation)
 def _run_user_sync(args) -> int:
+  from . import user
   if args.login:
     if args.dry_run or args.json: raise UmamiError("Use user-sync --remove --dry-run to preview cleanup.")
     return user.login()
@@ -211,22 +215,24 @@ def main(argv=None) -> int:
       ("enable", "[root] point Omarchy at the composed flavor tree (next boot)", lambda _: system.enable(), ()),
       ("disable", "[root] point Omarchy back to stock (next boot)", lambda _: system.disable(), ()),
       ("user-sync", "sync flavor plugins, defaults, and locks for your user", _run_user_sync,
-       ((("--recipe",), {"default": str(user.TREE_RECIPE), "help": "recipe to read (default: composed tree's copy)"}),
+       ((("--recipe",), {"help": "recipe to read (default: composed tree's copy)"}),
         flag("--dry-run", help="preview changes without applying them"), flag("--yes", help="approve new plugins and suites, or confirm their removal with --remove"),
         flag("--json", help=JSON_HELP), (("--operation",), {"help": argparse.SUPPRESS}),
         flag("--review", help="prompt for undecided plugins and suites"),
         flag("--remove", help="restore user defaults/bar and prompt to remove flavor plugins"),
         flag("--all", help=argparse.SUPPRESS), flag("--login", help=argparse.SUPPRESS))),
-      ("refresh", "reload Hyprland and omarchy-shell after a live flavor switch", lambda args: user.refresh(args.operation), ((("--operation",), {"help": argparse.SUPPRESS}),)),
+      ("refresh", "reload Hyprland and omarchy-shell after a live flavor switch", _refresh, ((("--operation",), {"help": argparse.SUPPRESS}),)),
       ("compose", "compose a recipe directly into an output directory", cmd_compose,
        (*common, (("--out",), {"required": True, "help": "destination directory for the composed tree"}))),
       ("system-sync", None, lambda _: system.system_sync(), ()),
   ]
+  tokens = list(sys.argv[1:] if argv is None else argv)
+  selected = tokens[0] if tokens and any(tokens[0] == row[0] for row in commands) else None
   for name, help_text, func, specs in commands:
+    if selected and name != selected: continue
     cmd = sub.add_parser(name, **({"help": help_text} if help_text is not None else {}))
     for opt_names, kw in specs: cmd.add_argument(*opt_names, **kw)
     cmd.set_defaults(func=func)
-  tokens = list(sys.argv[1:] if argv is None else argv)
   if tokens and tokens[0] in ("check", "explain"):
     args = sub.choices[tokens[0]].parse_intermixed_args(tokens[1:])
     args.command = tokens[0]

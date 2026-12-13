@@ -65,9 +65,9 @@ def copy_tree(source: Path, dest: Path):
   require(source.is_dir(), f"source directory not found: {source}")
   try: subprocess.run(["cp", "-rL", "--preserve=mode,timestamps", "--reflink=auto", f"{source}/.", str(dest)], check=True, capture_output=True, text=True)
   except subprocess.CalledProcessError as error: raise RecipeError(f"cannot copy {source}: {(error.stderr or error.stdout or str(error)).strip()}") from error
-def scan_manifests(root) -> dict:
+def scan_manifests(root, paths=None) -> dict:
   found = {}
-  for path in sorted((root / "shell/plugins").rglob("*.json")):
+  for path in sorted((root / "shell/plugins").rglob("*.json") if paths is None else paths):
     if (path.name == "manifest.json" or path.name.endswith(".manifest.json")) and isinstance(data := ui.read_json(path), dict) and data.get("id"):
       found.setdefault(data["id"], path)
   return found

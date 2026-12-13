@@ -37,7 +37,7 @@ for exe in "$@"; do
   py=$(realpath -- "$(command -v "$exe")")
   ln -sfn "$py" "$work/bin-test/python3"
   printf 'Testing %s with %s\n' "$version" "$("$py" --version)"
-  [[ $(PATH="$work/bin-test:$PATH" "$lib/bin/umami" --version) == "umami $version (${revision:0:12})" ]]
+  [[ $("$py" -IS "$lib/bin/umami" --version) == "umami $version (${revision:0:12})" ]]
   (cd "$lib" && PATH="$work/bin-test:$PATH" "$py" -I -B -W error -m unittest discover -s tests -t .) > "$work/tests.log" 2>&1 || {
     cat "$work/tests.log" >&2
     exit 1

@@ -152,12 +152,16 @@ class Selection:
 
   def hypr_index(self, dest):
     if "default/hypr" not in self.scope.direct: return lua.scan_hypr(dest / "default/hypr")
-    if self.index.hypr is None: self.index.hypr = lua.scan_hypr(self.index.root / "default/hypr")
+    if self.index.hypr is None:
+      paths = map(Path, self.index.group("default/hypr", ".lua"))
+      self.index.hypr = lua.scan_hypr(self.index.root / "default/hypr", paths)
     return self.index.hypr
 
   def manifests(self, dest):
     if "shell/plugins" not in self.scope.direct: return compose.scan_manifests(dest)
-    if self.index.manifests is None: self.index.manifests = compose.scan_manifests(self.index.root)
+    if self.index.manifests is None:
+      paths = (self.index.root / name for name in self.index.group("shell/plugins", "manifest.json"))
+      self.index.manifests = compose.scan_manifests(self.index.root, paths)
     return self.index.manifests
 
   def stage(self, source, dest):

@@ -1423,13 +1423,14 @@ class InstallPackagesTest(unittest.TestCase):
         '  -Q|-Qq) [[ ! -f $PACMAN_LOG.$3.removed && ( -f $PACMAN_LOG.$3.added || $3 == present-pkg || " $INSTALLED " == *" $3 "* ) ]] ;;\n'
         '  -Qqe) [[ " $EXPLICIT " == *" $3 "* ]] ;;\n'
         '  -Qi) var="NEEDS_${3//-/_}"; d="DATE_${3//-/_}"\n'
+        '       stamp=0; [[ ! -f $PACMAN_LOG.$3.added ]] || read -r stamp < "$PACMAN_LOG.$3.added"\n'
         '       printf "Name            : %s\\nRequired By     : %s\\nInstall Date    : %s\\n" "$3" "${!var:-None}" '
-        '"${!d:-$(LC_ALL=C date \'+%a %b %d %H:%M:%S %Y\')}" ;;\n'
+        '"${!d:-$(LC_ALL=C date -d "@$stamp" \'+%a %b %d %H:%M:%S %Y\')}" ;;\n'
         '  -Si) [[ $3 == repo-pkg ]] && printf "Repository      : omarchy\\nName            : repo-pkg\\n" || exit 1 ;;\n'
         '  -Rsp) shift 4; printf "%s\\n" "$@" $ORPHANS ;;\n'
         'esac\n')
     (bin_dir / "pacman").chmod(0o755)
-    (bin_dir / "omarchy-pkg-add").write_text('#!/bin/bash\necho "add $*" >> "$PACMAN_LOG"\nfor n in "$@"; do touch "$PACMAN_LOG.$n.added"; done\n')
+    (bin_dir / "omarchy-pkg-add").write_text('#!/bin/bash\necho "add $*" >> "$PACMAN_LOG"\nfor n in "$@"; do echo "$EPOCHSECONDS" > "$PACMAN_LOG.$n.added"; done\n')
     (bin_dir / "omarchy-pkg-add").chmod(0o755)
     (bin_dir / "omarchy-pkg-drop").write_text('#!/bin/bash\necho "drop $*" >> "$PACMAN_LOG"\nfor n in "$@"; do touch "$PACMAN_LOG.$n.removed"; done\n')
     (bin_dir / "omarchy-pkg-drop").chmod(0o755)
@@ -1542,21 +1543,12 @@ class InstallPackagesTest(unittest.TestCase):
     self.system.install_packages([{"name": "repo-pkg"}], "server")
     self.assertEqual(self.system.installed_packages(), {"repo-pkg": "server"})
     recorded = self.system.package_record()["repo-pkg"]["installed"]
+    epoch = Path(f"{self.log}.repo-pkg.added").read_text().strip()
+    expected = subprocess.check_output(["date", "-u", "-d", f"@{epoch}", "+%a %b %d %H:%M:%S %Y"],
+                                       text=True, env={**os.environ, "LC_ALL": "C"}).strip()
+    self.assertEqual(recorded, expected)
     os.environ["TZ"] = "Asia/Tokyo"
-    os.environ["INSTALLED"] = "repo-pkg"
-    fake_pacman = Path(self.tmp.name) / "bin/pacman"
-    fake_pacman.write_text(
-        '#!/bin/bash\necho "$* TZ=$TZ" >> "$PACMAN_LOG"\n'
-        'case $1 in\n'
-        '  -Q|-Qq) [[ ! -f $PACMAN_LOG.$3.removed && ( -f $PACMAN_LOG.$3.added || $3 == present-pkg || " $INSTALLED " == *" $3 "* ) ]] ;;\n'
-        '  -Qi) printf "Name            : %s\\nRequired By     : None\\nInstall Date    : %s\\n" "$3" '
-        '"$(LC_ALL=C date -d \'@1767607200\' \'+%a %b %d %H:%M:%S %Y\')" ;;\n'
-        '  -Rsp) shift 4; printf "%s\\n" "$@" ;;\n'
-        'esac\n')
-    fake_pacman.chmod(0o755)
-    self.assertEqual(self.system.install_date("repo-pkg"), "Mon Jan 05 10:00:00 2026")
-    self.assertTrue(recorded)
-    self.system.save_packages({"repo-pkg": {"flavor": "server", "installed": "Mon Jan 05 10:00:00 2026"}})
+    self.assertEqual(self.system.install_date("repo-pkg"), recorded)
     self.system.drop_packages(assume_yes=True)
     self.assertIn("drop repo-pkg", self.log.read_text().splitlines())
 

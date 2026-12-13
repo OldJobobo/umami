@@ -30,8 +30,9 @@ for unit in umami-users.path umami-users.service; do
 done
 mv "$work/tests" "$lib/tests"
 ln -s "$work/usr/share/umami/flavors" "$lib/examples"
-if command -v namcap >/dev/null; then
-  namcap "$pkg" | tee "$work/namcap"
+if checker=$(command -v namcap); then
+  # Resolve interpreter ownership against the system paths, outside any Python shims.
+  PATH=/usr/bin:/bin "$checker" "$pkg" | tee "$work/namcap"
   if grep -q ' E: ' "$work/namcap"; then exit 1; fi
 fi
 mkdir "$work/bin-test"

@@ -1,6 +1,7 @@
-import contextlib, functools, json, os, shutil, subprocess, sys, tempfile, threading, time
+import contextlib, functools, hashlib, inspect, json, os, shutil, subprocess, sys, tempfile, threading, time, uuid
 from pathlib import Path
-from . import ui
+from . import tiers, ui
+from .actions import Actions
 from .recipe import UmamiError, load
 TREE, INSTALLED_RECIPE = Path("/var/lib/umami/tree"), Path("/etc/umami/recipe.toml")
 TREE_RECIPE, SELF, SUITE_PATH, SHELL_CALL_TIMEOUT = TREE / ".flavor/recipe.toml", "/usr/lib/umami/bin/umami", "/usr/bin:/usr/local/bin", "30s"
@@ -14,6 +15,7 @@ SETTINGS = {
 }
 NO_FLAVOR, _held, run = type("NoFlavor", (), {"name": "", "plugins": [], "suites": []})(), [0], ui.run
 class PluginError(Exception): pass
+class WidgetAbsent(Exception): pass
 def _xdg(env: str, fallback: str) -> Path: return Path(os.environ.get(env) or Path.home() / fallback)
 def plugins_dir() -> Path: return Path.home() / ".config/omarchy/plugins"
 def state_file() -> Path: return _xdg("XDG_STATE_HOME", ".local/state") / "umami/plugins.json"
@@ -21,16 +23,27 @@ def cache_dir() -> Path: return _xdg("XDG_CACHE_HOME", ".cache") / "umami"
 def defaults_file() -> Path: return state_file().with_name("defaults.json")
 def undo_file() -> Path: return state_file().with_name("undo.json")
 def _applications_dir() -> Path: return _xdg("XDG_DATA_HOME", ".local/share") / "applications"
-def load_state() -> dict: return ui.read_json(state_file(), {})
-def save_state(state: dict): ui.write_json(state_file(), state)
-def load_undo() -> list: return ui.read_json(undo_file(), [])
-def save_undo(changes: list): ui.write_json(undo_file(), changes, unlink_empty=True)
-def save_defaults(applied: dict): ui.write_json(defaults_file(), applied)
+def load_state() -> dict:
+  data = ui.read_ledger(state_file(), {})
+  if any(not isinstance(v, dict) or not tiers.SHELL_ID.fullmatch(k.removeprefix("suite:")) for k, v in data.items()):
+    raise UmamiError(f"Invalid ownership record in {state_file()}")
+  return data
+def save_state(state: dict): ui.write_json(state_file(), state, private=True)
+def load_undo() -> list:
+  changes = ui.read_ledger(undo_file(), [])
+  if any(not isinstance(c, dict) or not c.get("flavor") or c.get("kind") not in ("theme", "setting", "bar", "added", "hide", "mime") for c in changes):
+    raise UmamiError(f"Invalid undo record in {undo_file()}")
+  return changes
+def save_undo(changes: list): ui.write_json(undo_file(), changes, unlink_empty=True, private=True)
+def save_defaults(applied: dict): ui.write_json(defaults_file(), applied, private=True)
 def command_key(command: list) -> str: return json.dumps(command)
 def bar_layout() -> dict: return _shell_section("bar", "layout")
 def one_at_a_time(command):
+  signature = inspect.signature(command)
   @functools.wraps(command)
   def run_it(*args, **kwargs):
+    if signature.bind(*args, **kwargs).arguments.get("dry_run"): return command(*args, **kwargs)
+    state_file().parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with ui.file_lock(state_file().with_name(".lock"), _held,
                       "Waiting for another umami user-sync to finish (a question open in another terminal?)"):
       return command(*args, **kwargs)
@@ -45,7 +58,8 @@ def _checked(command, message: str, shell: bool = False, limit: int = 300, **kwa
   if result.returncode != 0: raise PluginError(f"{message}: {_err(result, limit)}")
   return result
 def _notify(title: str, body: str):
-  if shutil.which("omarchy-notification-send"): run(["omarchy-notification-send", "--app-name", "umami", "-u", "normal", title, body])
+  with contextlib.suppress(OSError):
+    if shutil.which("omarchy-notification-send"): run(["omarchy-notification-send", "--app-name", "umami", "-u", "normal", title, body])
 def wait_for_shell(timeout: float) -> bool:
   deadline = time.monotonic() + timeout
   while time.monotonic() < deadline:
@@ -80,27 +94,70 @@ def fetch(plugin: dict) -> Path:
   except BaseException:
     shutil.rmtree(stage, ignore_errors=True)
     raise
-def _install_staged(stage: Path, target: Path, update: bool):
-  old, moving = None, False
+def _owned_checkout(path: Path, known: dict) -> bool:
+  git = path / ".git"
+  if path.is_symlink() or git.is_symlink() or not git.is_dir(): return False
+  if known.get("checkout"):
+    try:
+      if (git / "umami-id").read_text().strip() != known["checkout"]: return False
+    except OSError: return False
+  def query(*args): return run(["git", "--no-optional-locks", "-C", str(path), *args])
+  if query("rev-parse", "HEAD").stdout.strip() != known.get("commit"): return False
+  if query("config", "--get", "remote.origin.url").stdout.strip() != known.get("repo"): return False
+  status = query("status", "--porcelain", "--ignored=matching", "--untracked-files=all")
+  return status.returncode == 0 and not status.stdout and query("symbolic-ref", "-q", "HEAD").returncode == 1
+def _install_staged(stage: Path, target: Path, known: dict, record: dict, state: dict):
+  pid = target.name
+  old = target.with_name(f".{pid}.flavor-old")
+  incoming = target.with_name(f".{pid}.{record['checkout']}")
   try:
     target.parent.mkdir(parents=True, exist_ok=True)
-    if update:
-      old = target.with_name(f".{target.name}.flavor-old")
-      shutil.rmtree(old, ignore_errors=True)
-      target.rename(old)
-    moving = True
-    shutil.move(str(stage), str(target))
-  except OSError as error:
-    if moving: shutil.rmtree(target, ignore_errors=True) if target.is_dir() and not target.is_symlink() else target.unlink(missing_ok=True)
-    if moving and old and old.exists(): old.rename(target)
-    shutil.rmtree(stage, ignore_errors=True)
-    raise PluginError(str(error)) from error
-  if old: shutil.rmtree(old, ignore_errors=True)
+    (stage / ".git/umami-id").write_text(record["checkout"])
+    shutil.move(str(stage), str(incoming))
+    if old.exists() or old.is_symlink(): raise PluginError(f"an earlier backup remains at {old}. Review it before retrying")
+    if known:
+      if not _owned_checkout(target, known): raise PluginError("the installed checkout changed during the update. Left it in place")
+    elif target.exists() or target.is_symlink(): raise PluginError("another install appeared during download. Left it in place")
+    state[pid] = {**(known or {}), "installing": record}
+    save_state(state)
+    if known: target.rename(old)
+    try: incoming.rename(target)
+    except BaseException:
+      if known and not (target.exists() or target.is_symlink()): old.rename(target)
+      raise
+    state[pid] = record
+    save_state(state)
+    if known: shutil.rmtree(old)
+  except OSError as error: raise PluginError(str(error)) from error
+  finally:
+    for path in (stage, incoming): shutil.rmtree(path, ignore_errors=True)
+def _recover_install(target: Path, state: dict, dry_run: bool):
+  known = state.get(target.name, {})
+  if not (next_record := known.get("installing")): return known or None
+  before = {k: v for k, v in known.items() if k != "installing"}
+  old = target.with_name(f".{target.name}.flavor-old")
+  if _owned_checkout(target, next_record):
+    current = next_record
+    if not dry_run and before and _owned_checkout(old, before): shutil.rmtree(old)
+  elif not target.exists() and not target.is_symlink() and before and _owned_checkout(old, before):
+    if dry_run: raise PluginError(f"interrupted update. Run umami user-sync to restore {old}")
+    old.rename(target)
+    current = before
+  elif (before and _owned_checkout(target, before)) or (not before and not target.exists() and not target.is_symlink()):
+    current = before
+  else: raise PluginError(f"interrupted install. Review {target} and {old} before retrying")
+  if current: state[target.name] = current
+  else: state.pop(target.name, None)
+  if not dry_run: save_state(state)
+  return current or None
 def enable(plugin: dict):
-  run_shell_call(["omarchy-shell", "shell", "rescanPlugins"])
+  _checked(["omarchy-shell", "shell", "rescanPlugins"], "could not rescan plugins", shell=True)
   for _ in range(40):
     with contextlib.suppress(ValueError):
-      if any(e.get("id") == plugin["id"] for e in json.loads(run_shell_call(["omarchy-plugin-list", "--json"]).stdout or "[]")): break
+      entries = json.loads(run_shell_call(["omarchy-plugin-list", "--json"]).stdout or "[]")
+      if isinstance(entries, list) and (item := next((e for e in entries if isinstance(e, dict) and e.get("id") == plugin["id"]), None)):
+        if item.get("enabled"): return
+        break
     time.sleep(0.05)
   _checked(["omarchy-plugin-enable", plugin["id"], *(["--section", plugin["section"]] if plugin.get("section") else []),
             *(["--index", str(plugin["index"])] if plugin.get("index") is not None else [])], "omarchy-plugin-enable failed", shell=True)
@@ -143,13 +200,17 @@ def _unset_mime(mime: str):
 @contextlib.contextmanager
 def _undo_tx(flavor: str, kind: str, on_commit=None, **fields):
   entry = {"flavor": flavor, "kind": kind, **fields, "at": time.time()}
-  save_undo(load_undo() + [entry])
-  try: yield
-  except BaseException:
-    changes = load_undo()
-    if (idx := next((i for i in range(len(changes) - 1, -1, -1) if changes[i] == entry), None)) is not None:
-      save_undo(changes[:idx] + changes[idx + 1:])
+  previous = load_undo()
+  save_undo(previous + [entry])
+  try: yield entry
+  except (PluginError, WidgetAbsent, OSError):
+    save_undo(previous)
     raise
+  if kind == "added":
+    path = _applications_dir() / f"{entry['name']}.desktop"
+    if not path.is_file() or path.is_symlink(): raise PluginError(f"could not verify {path}")
+    entry["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    save_undo(previous + [entry])
   if on_commit: on_commit()
 def _try_undo(lines: list, flavor: str, kind: str, fn, done_msg: str, **fields) -> bool:
   try:
@@ -157,10 +218,10 @@ def _try_undo(lines: list, flavor: str, kind: str, fn, done_msg: str, **fields) 
     lines.append(done_msg)
     return True
   except PluginError as error:
-    lines.append(f"  FAILED    {error}")
+    lines.fail(kind, str(error))
     return False
 def apply_apps(recipe, apps: dict, mine: dict, applied: dict, dry_run: bool) -> list:
-  lines, done = [], mine.setdefault("apps", {})
+  lines, done = Actions(), mine.setdefault("apps", {})
   hidden, added, opened = (done.setdefault(k, {}) for k in ("hidden", "added", "open"))
   for name in apps.get("hide", []):
     if name in hidden: continue
@@ -198,8 +259,9 @@ def apply_apps(recipe, apps: dict, mine: dict, applied: dict, dry_run: bool) -> 
       opened[mime] = app
   if not dry_run: save_defaults(applied)
   return lines
-def load_applied() -> dict:
-  applied, changes, migrated = ui.read_json(defaults_file(), {}), None, False
+def load_applied() -> dict: return _defaults_state(False)[0]
+def _defaults_state(dry_run: bool):
+  applied, changes, migrated = ui.read_ledger(defaults_file(), {}), load_undo(), False
   as_dict = lambda v: v if isinstance(v, dict) else {}
   as_num = lambda v: v if isinstance(v, (int, float)) and not isinstance(v, bool) else 0
   for name, mine in sorted(applied.items(), key=lambda item: as_num(as_dict(item[1]).get("applied_at"))):
@@ -207,7 +269,6 @@ def load_applied() -> dict:
     apps = as_dict(mine.get("apps"))
     if not (set(mine) & set(OLD_KEYS) or any(isinstance(v, dict) for v in as_dict(apps.get("hidden")).values())): continue
     migrated = True
-    if changes is None: changes = load_undo()
     at = as_num(mine.get("applied_at"))
     add = lambda kind, **fields: changes.append({"flavor": name, "kind": kind, **fields, "at": at})
     if mine.get("theme") and mine.get("before_theme"): add("theme", before=mine["before_theme"], value=mine["theme"])
@@ -223,14 +284,14 @@ def load_applied() -> dict:
     for app, kind in as_dict(apps.get("added")).items():
       if kind: add("added", name=app, type=kind)
     for key in OLD_KEYS: mine.pop(key, None)
-  if migrated:
+  if migrated and not dry_run:
     save_undo(changes)
     save_defaults(applied)
-  return applied
+  return applied, changes
 def apply_defaults(recipe, dry_run=False, shell_timeout=60.0, waiting=False) -> list:
-  mine = (applied := load_applied()).setdefault(recipe.name, {})
+  mine = (applied := _defaults_state(dry_run)[0]).setdefault(recipe.name, {})
   if isinstance(mine.get("bar"), dict): mine["bar_done"] = sorted({command_key(c) for c in bar_commands(mine.pop("bar"))})
-  lines, settings, locks = [], mine.setdefault("settings", {}), set(mine.get("locked") or [])
+  lines, settings, locks = Actions(), mine.setdefault("settings", {}), set(mine.get("locked") or [])
   background_before = get_setting("background") if not dry_run and "background" in recipe.defaults and "background" not in settings else None
   for locked, table in ((False, recipe.defaults), (True, recipe.locked)):
     if not table: continue
@@ -258,14 +319,25 @@ def apply_defaults(recipe, dry_run=False, shell_timeout=60.0, waiting=False) -> 
     if bar := table.get("bar"):
       commands, done = bar_commands(bar), set(mine.get("bar_done", []))
       todo = commands if locked else [c for c in commands if command_key(c) not in done]
-      if todo and waiting: lines.append(f"  waiting   {'locked ' if locked else ''}bar layout, until the plugins are decided")
+      if todo and waiting: lines.wait("bar layout", "finish the plugin changes first")
       elif todo:
         todo = todo if dry_run else [c for c in todo if not set(c) & {p["id"] for p in recipe.plugins if not (plugins_dir() / p["id"]).exists()}]
         if dry_run: lines += [f"  would run {' '.join(c)}{suffix}" for c in todo]
         elif todo:
-          with tx("bar=" + json.dumps(todo), "bar", commands=todo, before=bar_layout()): skipped = run_bar(todo, shell_timeout)
-          remember(mine, "bar_done", sorted((done | {command_key(c) for c in todo}) & {command_key(c) for c in commands}))
-          lines += [f"  {verb} bar layout{'' if locked or len(todo) == len(commands) else f' ({len(todo)} changed)'}", *skipped]
+          _need_shell(None, shell_timeout, "bar layout: the shell is not running (run umami user-sync again)")
+          done.intersection_update(map(command_key, commands))
+          count = 0
+          for cmd in todo:
+            try:
+              with tx("bar=" + command_key(cmd), "bar", commands=[cmd], before=bar_layout()): run_widget(cmd)
+              count += 1
+            except WidgetAbsent as error: lines.append(f"  skipped   {error}")
+            except (PluginError, OSError) as error:
+              lines.fail("bar layout", str(error))
+              break
+            done.add(command_key(cmd))
+            remember(mine, "bar_done", sorted(done))
+          if count: lines.append(f"  {verb} bar layout{'' if count == len(commands) else f' ({count} changed)'}")
     for key in SETTINGS:
       if key not in table: continue
       value = str(recipe.root / table[key]) if key == "background" else table[key]
@@ -282,18 +354,15 @@ def apply_defaults(recipe, dry_run=False, shell_timeout=60.0, waiting=False) -> 
             with tx(f"{key}={json.dumps(value, sort_keys=True)}", "setting", key=key, before=before_val, value=value): set_setting(key, value)
             lines.append(f"  {verb} {describe(key, value)}")
           remember(settings, key, value)
-        except PluginError as error: lines.append(f"  FAILED    {error}")
+        except PluginError as error: lines.fail(key, str(error))
     if not locked and table.get("apps"): lines += apply_apps(recipe, table["apps"], mine, applied, dry_run)
   return lines
-def run_bar(commands: list, shell_timeout: float) -> list:
-  _need_shell(None, shell_timeout, "bar layout: the shell is not running (run umami user-sync again)")
-  skipped = []
-  for cmd in commands:
-    res = run_shell_call(cmd)
-    if res.returncode == 0 or (cmd[0] == "omarchy-plugin-disable" and "is not known" in res.stderr): continue
-    if cmd[0] == "omarchy-bar" and "could not find widget" in res.stderr: skipped.append(f"  skipped   {' '.join(cmd[1:3])}: not on your bar")
-    else: raise PluginError(f"bar layout: {' '.join(cmd)}: {_err(res)}")
-  return skipped
+def run_widget(cmd: list):
+  res = run_shell_call(cmd)
+  if res.returncode == 0: return
+  if cmd[0] == "omarchy-plugin-disable" and "is not known" in res.stderr: raise WidgetAbsent(f"{cmd[1]}: not installed")
+  if cmd[0] == "omarchy-bar" and "could not find widget" in res.stderr: raise WidgetAbsent(f"{' '.join(cmd[1:3])}: not on your bar")
+  raise PluginError(f"{' '.join(cmd)}: {_err(res)}")
 def bar_commands(bar: dict) -> list:
   add_move = [["omarchy-bar", verb, e["id"], "--section", e["section"], *(["--index", str(e["index"])] if "index" in e else [])]
               for verb, kind in (("put", "add"), ("move", "move")) for e in bar.get(kind, [])]
@@ -327,16 +396,24 @@ def _apply_or_dry(dry_run: bool, dry_msg: str, fn, done_msg: str) -> str:
   fn()
   return f"  {done_msg}"
 def restore_defaults(shell_timeout: float = 60.0, dry_run: bool = False, keep: str | None = None) -> list:
-  applied, changes = load_applied(), load_undo()
-  lines, left, expected_bg, pending_bg, shell_ready = [], {}, None, None, None
+  applied, changes = _defaults_state(dry_run)
+  lines, left, expected_bg, pending_bg, shell_ready = Actions(), {}, None, None, None
+  blocked, backgrounds, preview = set(), [], {}
   for index, change in reversed(list(enumerate(changes))):
     if (flavor := change.get("flavor")) == keep: continue
     kind, kept = change.get("kind"), lambda what, what_it="it": lines.append(f"  kept      {what}: you changed {what_it} after {flavor} set it")
+    target = (kind, change.get("key") or change.get("name") or change.get("type"))
+    if target in blocked:
+      left[index] = change
+      continue
     try:
       if kind == "theme":
-        if _norm(cur := _current_theme()) != _norm(change["value"]): kept(f"theme {cur}")
-        elif dry_run or change.get("before"):
+        cur = preview.get(target) or _current_theme()
+        if not cur: raise PluginError("cannot read the current theme")
+        if _norm(cur) != _norm(change["value"]): kept(f"theme {cur}")
+        elif change.get("before"):
           lines.append(_apply_or_dry(dry_run, f"restore theme {change['before']}", lambda: _set_theme(change["before"]), f"restored  theme {change['before']}"))
+          if dry_run: preview[target] = change["before"]
       elif kind == "setting":
         key, before = change["key"], change.get("before")
         if before in (None, "", {}): continue
@@ -344,10 +421,14 @@ def restore_defaults(shell_timeout: float = 60.0, dry_run: bool = False, keep: s
           if same_setting(key, expected_bg := get_setting("background") if expected_bg is None else expected_bg, change["value"]):
             expected_bg = before
             if dry_run: lines.append(f"  would restore {describe(key, before)}")
-            else: pending_bg = (index, before)
+            else:
+              pending_bg = before
+              backgrounds.append(index)
           else: kept("background")
-        elif not same_setting(key, get_setting(key), change["value"]): kept(key.replace("_", " "))
-        else: lines.append(_apply_or_dry(dry_run, f"restore {describe(key, before)}", lambda: set_setting(key, before), f"restored  {describe(key, before)}"))
+        elif not same_setting(key, preview.get(target) or get_setting(key), change["value"]): kept(key.replace("_", " "))
+        else:
+          lines.append(_apply_or_dry(dry_run, f"restore {describe(key, before)}", lambda: set_setting(key, before), f"restored  {describe(key, before)}"))
+          if dry_run: preview[target] = before
       elif kind == "bar":
         pairs, changed = restore_pairs(change["commands"], change["before"], bar_layout())
         if pairs and dry_run: lines += [f"  would run {' '.join(cmd)}" for cmd, _ in pairs]
@@ -356,18 +437,24 @@ def restore_defaults(shell_timeout: float = 60.0, dry_run: bool = False, keep: s
           for cmd, source in pairs:
             if (res := run_shell_call(cmd)).returncode != 0:
               failed.append(source)
-              lines.append(f"  FAILED    {' '.join(cmd)}: {_err(res, 200)}")
-          if failed: left[index] = {**change, "commands": failed}
+              lines.fail(" ".join(cmd), _err(res, 200))
+          if failed:
+            left[index] = {**change, "commands": failed}
+            blocked.add(target)
           if len(failed) < len(pairs): lines.append("  restored  bar layout")
         lines += [f"  kept      {wid}: you changed it after {flavor} did" for wid in sorted(set(changed))]
       elif kind == "hide":
         mine_path = _applications_dir() / f"{change['name']}.desktop"
-        if not dry_run and not (mine_path.is_file() and mine_path.read_text() == change["wrote"]):
+        if not (mine_path.is_file() and not mine_path.is_symlink() and mine_path.read_text() == change["wrote"]):
           lines.append(f"  kept      {change['name']}: you changed its launcher since")
         else:
           restore_fn = (lambda: mine_path.unlink()) if change.get("before") is None else (lambda: mine_path.write_text(change["before"]))
           lines.append(_apply_or_dry(dry_run, f"restore {change['name']} in the launcher", restore_fn, f"restored  {change['name']} in the launcher"))
       elif kind == "added" and (_applications_dir() / f"{change['name']}.desktop").exists():
+        launcher = _applications_dir() / f"{change['name']}.desktop"
+        if launcher.is_symlink() or not launcher.is_file() or hashlib.sha256(launcher.read_bytes()).hexdigest() != change.get("sha256"):
+          lines.append(f"  kept      {change['name']}: unable to verify the original launcher")
+          continue
         rm_cmd = ["omarchy-webapp-remove" if change["type"] == "webapps" else "omarchy-tui-remove", change["name"]]
         lines.append(_apply_or_dry(dry_run, f"remove {change['name']}", lambda: _checked(rm_cmd, f"removing {change['name']}", limit=200), f"removed   {change['name']}"))
       elif kind == "mime":
@@ -376,19 +463,20 @@ def restore_defaults(shell_timeout: float = 60.0, dry_run: bool = False, keep: s
         else:
           before = change["before"] if dry_run else change.get("before")
           lines.append(_apply_or_dry(dry_run, f"open {mime} with {before or 'what it did before'}",
-                                     (lambda: run(["xdg-mime", "default", before, mime])) if before else (lambda: _unset_mime(mime)),
+                                     (lambda: _checked(["xdg-mime", "default", before, mime], f"restoring {mime}")) if before else (lambda: _unset_mime(mime)),
                                      f"restored  {mime} with {before}" if before else f"restored  {mime} as it was"))
     except (PluginError, KeyError, OSError) as error:
       left[index] = change
-      lines.append(f"  FAILED    {error}")
+      blocked.add(target)
+      lines.fail(f"restoring {kind}", str(error))
   if pending_bg and not dry_run:
-    try: lines.append(_apply_or_dry(False, "", lambda: set_setting("background", pending_bg[1]), f"restored  {describe('background', pending_bg[1])}"))
-    except PluginError as error:
-      left[pending_bg[0]] = changes[pending_bg[0]]
-      lines.append(f"  FAILED    {error}")
+    try: lines.append(_apply_or_dry(False, "", lambda: set_setting("background", pending_bg), f"restored  {describe('background', pending_bg)}"))
+    except (PluginError, OSError) as error:
+      left.update({index: changes[index] for index in backgrounds})
+      lines.fail("restoring background", str(error))
   if dry_run: return lines
   save_undo([left.get(i, c) for i, c in enumerate(changes) if c.get("flavor") == keep or i in left])
-  ui.write_json(defaults_file(), {name: mine for name, mine in applied.items() if name == keep}, unlink_empty=True)
+  ui.write_json(defaults_file(), {name: mine for name, mine in applied.items() if name == keep}, unlink_empty=True, private=True)
   if left: lines.append(f"  run {SELF} user-sync --remove again to retry what failed")
   return lines
 def _label(key: str, state: dict) -> str: return f"{key[6:]} (the {(state.get(key) or {}).get('package')} suite)" if key.startswith("suite:") else key
@@ -422,64 +510,117 @@ def ask_removal(recipe, state: dict, ids: list) -> bool:
 def _plugin_script(pid: str, rel: str):
   root = (plugins_dir() / pid).resolve()
   return path if (path := (root / rel).resolve()).is_relative_to(root) and path.is_file() and os.access(path, os.X_OK) else None
-def setup_plugins(recipe, state: dict, dry_run: bool) -> list:
-  lines = []
-  for plugin in recipe.plugins:
-    pid, known = plugin["id"], state.get(plugin["id"])
-    if not plugin.get("setup") or not known or known.get("declined") or known.get("kept"): continue
-    if known.get("setup_done"):
-      if not dry_run and plugin.get("teardown") != known.get("teardown"):
-        if plugin.get("teardown"): known["teardown"] = plugin["teardown"]
-        else: known.pop("teardown", None)
+def sync_plugin(recipe, plugin, state, dry_run, shell_ready, shell_timeout, lines, installed):
+  pid = plugin["id"]
+  target, known = plugins_dir() / pid, state.get(pid)
+  present = target.exists() or target.is_symlink()
+  want = plugin["commit"]
+  if known and known.get("declined"): lines.append(f"  skipped   {pid}: you said no")
+  elif known and known.get("kept"): lines.append(f"  yours     {pid}: you chose to keep this plugin")
+  elif known and not present: lines.append(f"  skipped   {pid}: you removed it")
+  elif not known and present: lines.append(f"  yours     {pid}: already installed, left alone")
+  elif known and known.get("repo") != plugin["repo"]:
+    lines.fail(pid, "the recipe now names a different repository. Review the source before changing this plugin")
+  else:
+    update = bool(known)
+    fetching = not known or known.get("commit") != want
+    setup = plugin.get("setup") and not (known or {}).get("setup_done")
+    if known and (fetching or setup or known.get("pending_shell")) and not _owned_checkout(target, known):
+      lines.append(f"  yours     {pid}: local edits or a different checkout, left alone")
+      return shell_ready
+    if fetching:
+      if dry_run:
+        lines.append(f"  would {'update' if known else 'install':<7} {pid} @ {want[:12]}")
+        if setup: lines.append(f"  would set up {pid} ({plugin['setup']})")
+        return shell_ready
+      step = "rescan" if update and known.get("pending_shell") != "enable" else "enable"
+      saved = {k: v for k, v in (known or {}).items() if k in ("setup_done", "teardown")}
+      record = {**saved, "commit": want, "repo": plugin["repo"], "flavor": recipe.name, "checkout": uuid.uuid4().hex, "pending_shell": step}
+      if setup: record["pending_setup"] = plugin["setup"]
+      _install_staged(fetch(plugin), target, known, record, state)
+      known = record
+      lines.append(f"  {'updated' if update else 'installed':<9} {pid} @ {want[:12]}")
+    if step := known.get("pending_shell"):
+      if dry_run: lines.append(f"  would {step} {pid}")
+      else:
+        shell_ready = _need_shell(shell_ready, shell_timeout, f"installed, but the shell is not running to {step} it. Run umami user-sync again")
+        if step == "enable": enable(plugin)
+        else: _checked(["omarchy-shell", "shell", "rescanPlugins"], "could not rescan plugins", shell=True)
+        del known["pending_shell"]
         save_state(state)
-    elif not (plugins_dir() / pid).exists(): continue
-    elif dry_run: lines.append(f"  would set up {pid} ({plugin['setup']})")
-    else:
-      script = _plugin_script(pid, plugin["setup"])
-      res = run_shell_call([str(script)]) if script else None
-      if res is None or res.returncode != 0:
-        why = _err(res, 200) if res else f"{plugin['setup']} isn't in the plugin"
-        lines.append(f"  FAILED    setting up {pid}: {why}")
-        continue
-      known["setup_done"] = True
-      if plugin.get("teardown"): known["teardown"] = plugin["teardown"]
+        if not fetching: lines.append(f"  {'enabled' if step == 'enable' else 'rescanned':<9} {pid}")
+    elif not fetching: lines.append(f"  ok        {pid} @ {want[:12]}")
+    if setup:
+      if dry_run: lines.append(f"  would set up {pid} ({plugin['setup']})")
+      else:
+        known["pending_setup"] = plugin["setup"]
+        save_state(state)
+        script = _plugin_script(pid, plugin["setup"])
+        if not script: raise PluginError(f"setup script {plugin['setup']} is missing or not executable")
+        _checked([str(script)], "setup failed", shell=True, limit=200)
+        known["setup_done"] = True
+        del known["pending_setup"]
+        if plugin.get("teardown"): known["teardown"] = plugin["teardown"]
+        save_state(state)
+        lines.append(f"  set up    {pid}")
+    elif not dry_run and known.get("pending_setup"):
+      del known["pending_setup"]
       save_state(state)
-      lines.append(f"  set up    {pid}")
-  return lines
-def tidy(recipe, state: dict, ids: list, dry_run: bool, interactive: bool, assume_yes: bool, ask=None) -> list:
-  ids = [pid for pid in ids if pid in state and not state[pid].get("kept")]
-  if not ids: return []
-  if dry_run or assume_yes or not interactive: return [f"  leftover  {_label(pid, state)}: from an earlier flavor (user-sync --review asks)" for pid in ids]
-  lines = []
-  if not (ask or ask_leftovers)(recipe, state, ids):
-    for pid in ids:
+    if fetching: installed.append(pid)
+  return shell_ready
+def tidy(recipe, state: dict, ids: list, dry_run: bool, interactive: bool, assume_yes: bool, ask=None) -> Actions:
+  lines, eligible = Actions(), []
+  for pid in ids:
+    if not (known := state.get(pid)) or known.get("kept") or known.get("declined"): continue
+    if known.get("installing"): lines.fail(pid, "interrupted install. Run umami user-sync before removing it")
+    elif not pid.startswith("suite:") and not _owned_checkout(plugins_dir() / pid, known):
+      lines.append(f"  yours     {pid}: local edits or a different checkout, left alone")
+    else: eligible.append(pid)
+  if not eligible: return lines
+  if dry_run or assume_yes or not interactive:
+    for pid in eligible: lines.wait(_label(pid, state), "from an earlier flavor. Run umami user-sync --review to decide")
+    return lines
+  if not (ask or ask_leftovers)(recipe, state, eligible):
+    for pid in eligible:
       state[pid]["kept"] = True
       lines.append(f"  kept      {_label(pid, state)}: yours now")
-  else:
-    for pid in ids:
+    save_state(state)
+    return lines
+  for pid in eligible:
+    known = state[pid]
+    try:
       if pid.startswith("suite:"):
-        if not Path((known := state[pid])["command"]).exists():
-          lines.append(f"  FAILED    removing {_label(pid, state)}: {known['command']} is gone; reinstall the {known.get('package')} package to uninstall it")
-          continue
-        res = run_shell_call([known["command"], *known["uninstall"]])
+        command = known["command"]
+        if not Path(command).exists(): raise PluginError(f"{command} is gone. Reinstall {known['package']} to uninstall the suite")
+        if run(["pacman", "-Qqo", "--", command]).stdout.strip() != known["package"]: raise PluginError(f"{command} has changed ownership")
+        _checked([command, *known["uninstall"]], "uninstall failed", shell=True)
       else:
-        if state[pid].get("teardown") and (script := _plugin_script(pid, state[pid]["teardown"])) and (undone := run_shell_call([str(script)])).returncode != 0:
-          lines.append(f"  FAILED    removing {pid}: its teardown failed, so it stays: {_err(undone, 200)}")
-          continue
-        res = run_shell_call(["omarchy-plugin-remove", pid, "--yes"])
-      if res.returncode == 0:
-        lines.append(f"  removed   {_label(pid, state)}")
-        state.pop(pid, None)
-      else: lines.append(f"  FAILED    removing {pid}: {_err(res, 200)}")
-  save_state(state)
+        target = plugins_dir() / pid
+        if not _owned_checkout(target, known): raise PluginError("the checkout changed since review. Left it in place")
+        if known.get("teardown"):
+          script = _plugin_script(pid, known["teardown"])
+          if not script: raise PluginError(f"teardown script {known['teardown']} is missing or not executable")
+          _checked([str(script)], "teardown failed", shell=True, limit=200)
+          known.pop("teardown")
+          known.pop("setup_done", None)
+          save_state(state)
+          if not _owned_checkout(target, known): raise PluginError("teardown changed the checkout. Left it in place")
+        _checked(["omarchy-plugin-remove", pid, "--yes"], "removal failed", shell=True)
+        if target.exists() or target.is_symlink(): raise PluginError(f"{target} still exists")
+      lines.append(f"  removed   {_label(pid, state)}")
+      del state[pid]
+      save_state(state)
+    except (PluginError, OSError) as error: lines.fail(f"removing {pid}", str(error))
   return lines
 def sync_suite(recipe, suite, state, dry_run, interactive, shell_ready, shell_timeout):
   sid, key = suite["id"], f"suite:{suite['id']}"
   if (known := state.get(key)) and known.get("declined"): return f"  skipped   {sid}: you said no", None, shell_ready
   if known and known.get("kept"): return f"  yours     {sid}: you chose to keep this suite", None, shell_ready
+  if known and (known.get("package") != suite["package"] or Path(known["command"]).name != suite["command"]):
+    return "the package or installer changed. Review it before updating", False, shell_ready
   out = run(["pacman", "-Q", "--", suite["package"]])
   if not (version := parts[1] if out.returncode == 0 and len(parts := out.stdout.split()) == 2 else ""):
-    return f"  FAILED    {sid}: the {suite['package']} package is not installed (sudo umami flavor {recipe.name} installs it)", False, shell_ready
+    return f"the {suite['package']} package is not installed (sudo umami flavor {recipe.name} installs it)", False, shell_ready
   if known and known.get("version") == version: return f"  ok        {sid} ({suite['package']} {version})", None, shell_ready
   action = "update" if known else "install"
   if dry_run: return f"  would {action:<7} {sid} ({suite['package']} {version})", None, shell_ready
@@ -492,7 +633,7 @@ def sync_suite(recipe, suite, state, dry_run, interactive, shell_ready, shell_ti
     if interactive: code, why = subprocess.run(command, env=env).returncode, "see its output above"
     else: code, why = (res := run(command, env=env)).returncode, (res.stderr or res.stdout).strip()[-300:]
     if code != 0: raise PluginError(f"{' '.join(command)} failed: {why}")
-  except PluginError as error: return f"  FAILED    {sid}: {error}", False, shell_ready
+  except PluginError as error: return str(error), False, shell_ready
   state[key] = {"suite": True, "package": suite["package"], "version": version, "command": command[0], "uninstall": suite["uninstall"], "flavor": recipe.name}
   save_state(state)
   return f"  {'installed' if action == 'install' else 'updated':<9} {sid} ({suite['package']} {version})", True, shell_ready
@@ -502,21 +643,21 @@ def open_review(flags: str = "--review") -> bool:
   try: proc.wait(timeout=0.05)
   except subprocess.TimeoutExpired: threading.Thread(target=proc.wait, daemon=True).start()
   return True
-def _wait_review(msg: str, flags: str = "--review") -> str: return f"  waiting   {msg}" + ("" if open_review(flags) else f" (run {SELF} user-sync {flags})")
+def _review(msg: str, flags: str = "--review") -> str: return msg + ("" if open_review(flags) else f" (run {SELF} user-sync {flags})")
 @one_at_a_time
 def remove(interactive: bool = False, assume_yes: bool = False, dry_run: bool = False, shell_timeout: float = 60.0, everything: bool = False) -> int:
   current = None
-  if not everything and INSTALLED_RECIPE.is_file():
-    with contextlib.suppress(UmamiError): current = load(INSTALLED_RECIPE)
-  lines, state = ([] if interactive else restore_defaults(shell_timeout, dry_run=dry_run, keep=current.name if current else None)), load_state()
+  if not everything and INSTALLED_RECIPE.is_file(): current = load(INSTALLED_RECIPE)
+  lines, state = (Actions() if interactive else restore_defaults(shell_timeout, dry_run=dry_run, keep=current.name if current else None)), load_state()
   ids = _leftovers(current or NO_FLAVOR, state)
   if dry_run: lines += tidy(NO_FLAVOR, state, ids, dry_run=True, interactive=False, assume_yes=False)
   elif ids and not interactive and not assume_yes and not sys.stdin.isatty():
-    lines.append(_wait_review("for your answer about the flavor's plugins", "--remove --review"))
+    lines.wait("plugins", _review("please review removal", "--remove --review"))
   elif ids: lines += tidy(NO_FLAVOR, state, ids, dry_run=False, interactive=True, assume_yes=False, ask=(lambda *_: True) if assume_yes else ask_removal)
-  print(ui.style(("removing the flavor would" + (":" if lines else " change nothing")) if dry_run else ("flavor removed" + (":" if lines else "")), "bold"))
+  heading = ("removing the flavor would" + (":" if lines else " change nothing")) if dry_run else "flavor removal"
+  print(ui.style(heading, "bold"))
   for line in lines: print(ui.tint_action(line))
-  return 0
+  return int(bool(lines.failures))
 def login() -> int:
   if INSTALLED_RECIPE.exists() or os.environ.get("OMARCHY_PATH", "").rstrip("/") == str(TREE): return 0
   return remove() if undo_file().exists() or defaults_file().exists() or _leftovers(NO_FLAVOR, load_state()) else 0
@@ -525,16 +666,25 @@ def refresh() -> int:
   if reload_res.returncode != 0 or shell_res.returncode != 0:
     _notify("Flavor switched", f"Log out and back in to finish. {(shell_res.stderr or reload_res.stderr or '').strip()[:200]}".strip())
     return 1
-  wait_for_shell(30)
+  if not wait_for_shell(30):
+    _notify("Shell unavailable", "Run umami refresh when the shell is ready.")
+    return 1
   code = sync()
-  _notify(f"Flavor {load(TREE_RECIPE).name}", "Switched without a reboot.")
+  if code: _notify("User settings incomplete", "Run umami user-sync to retry.")
+  else: _notify(f"Flavor {load(TREE_RECIPE).name}", "The shell reloaded.")
   return code
 @one_at_a_time
 def sync(recipe_path=TREE_RECIPE, dry_run=False, shell_timeout=60.0, interactive=False, assume_yes=False) -> int:
   recipe, state = load(recipe_path), load_state()
-  left = _leftovers(recipe, state)
-  if not (recipe.plugins or recipe.suites or recipe.defaults or recipe.locked or left): return 0
-  lines, failed, installed, shell_ready, deferred = [], 0, [], None, set()
+  lines, installed, shell_ready, deferred = Actions(), [], None, set()
+  for pid, record in list(state.items()):
+    if record.get("installing"):
+      try: _recover_install(plugins_dir() / pid, state, dry_run)
+      except (OSError, PluginError) as error:
+        lines.fail(pid, str(error))
+        deferred.add(pid)
+  left = [pid for pid in _leftovers(recipe, state) if pid not in deferred]
+  if not (recipe.plugins or recipe.suites or recipe.defaults or recipe.locked or left or lines): return 0
   pending = [p for p in recipe.plugins if not state.get(p["id"]) and not ((t := plugins_dir() / p["id"]).exists() or t.is_symlink())]
   pending_suites = [s for s in recipe.suites if not state.get(f"suite:{s['id']}")]
   if not dry_run and not assume_yes:
@@ -544,48 +694,28 @@ def sync(recipe_path=TREE_RECIPE, dry_run=False, shell_timeout=60.0, interactive
           for key in new_ids: state[key] = {"declined": True, "flavor": recipe.name}
           save_state(state)
       else:
-        deferred, left = set(new_ids), []
-        lines.append(_wait_review("for your OK: " + ", ".join(sorted(d.removeprefix("suite:") for d in deferred))))
+        deferred.update(new_ids)
+        left = []
+        lines.wait("plugin approval", _review(", ".join(sorted(d.removeprefix("suite:") for d in new_ids))))
     elif left and not interactive:
-      lines.append(_wait_review("for your answer about plugins from an earlier flavor"))
+      lines.wait("plugins", _review("review plugins from an earlier flavor"))
       left = []
   for suite in recipe.suites:
     if f"suite:{suite['id']}" in deferred: continue
-    line, ok, shell_ready = sync_suite(recipe, suite, state, dry_run, interactive, shell_ready, shell_timeout)
-    lines.append(line)
-    if ok is False: failed += 1
-    elif ok: installed.append(suite["id"])
-  for plugin in recipe.plugins:
-    pid, target, known = plugin["id"], plugins_dir() / plugin["id"], state.get(plugin["id"])
-    present = target.exists() or target.is_symlink()
-    if pid in deferred: continue
-    if known and known.get("declined"): lines.append(f"  skipped   {pid}: you said no (omarchy plugin add it yourself if you change your mind)")
-    elif known and known.get("kept"): lines.append(f"  yours     {pid}: you chose to keep this plugin")
-    elif known and not present: lines.append(f"  skipped   {pid}: you removed it")
-    elif not known and present: lines.append(f"  yours     {pid}: already installed, left alone")
-    elif known and known.get("commit") == plugin["commit"]: lines.append(f"  ok        {pid} @ {plugin['commit'][:12]}")
-    elif dry_run: lines.append(f"  would {'update' if known else 'install':<7} {pid} @ {plugin['commit'][:12]}")
+    try: line, ok, shell_ready = sync_suite(recipe, suite, state, dry_run, interactive, shell_ready, shell_timeout)
+    except OSError as error: lines.fail(suite["id"], str(error))
     else:
-      update = bool(known)
-      try:
-        _install_staged(fetch(plugin), target, update=update)
-        kept = {k: known[k] for k in ("setup_done", "teardown") if k in known} if update else {}
-        state[pid] = {**kept, "commit": plugin["commit"], "repo": plugin["repo"], "flavor": recipe.name}
-        save_state(state)
-        if update: run_shell_call(["omarchy-shell", "shell", "rescanPlugins"])
-        else:
-          shell_ready = _need_shell(shell_ready, shell_timeout, "installed, but the shell is not running to enable it (run user-sync again, or omarchy plugin enable)")
-          enable(plugin)
-        installed.append(pid)
-        lines.append(f"  {'updated' if update else 'installed':<9} {pid} @ {plugin['commit'][:12]}")
-      except PluginError as error:
-        failed += 1
-        lines.append(f"  FAILED    {pid}: {error}")
-  lines += setup_plugins(recipe, state, dry_run) + tidy(recipe, state, left, dry_run, interactive, assume_yes)
-  try: lines += apply_defaults(recipe, dry_run, shell_timeout, waiting=bool(deferred))
-  except PluginError as error:
-    failed += 1
-    lines.append(f"  FAILED    {error}")
+      if ok is False: lines.fail(suite["id"], line)
+      else: lines.append(line)
+      if ok: installed.append(suite["id"])
+  for plugin in recipe.plugins:
+    if plugin["id"] in deferred: continue
+    try: shell_ready = sync_plugin(recipe, plugin, state, dry_run, shell_ready, shell_timeout, lines, installed)
+    except (PluginError, OSError) as error: lines.fail(plugin["id"], str(error))
+  lines += tidy(recipe, state, left, dry_run, interactive, assume_yes)
+  try: lines += apply_defaults(recipe, dry_run, shell_timeout, waiting=bool(deferred or lines.failures))
+  except (PluginError, OSError) as error: lines.fail("applying defaults", str(error))
+  failed = lines.failures
   body = "\n".join(ui.tint_action(line) for line in lines) if lines else ui.style("  nothing to do", "dim")
   print(ui.style(f"flavor {recipe.name}: user layer", "bold") + "\n" + body)
   if (installed or failed) and not dry_run:

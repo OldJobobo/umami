@@ -3,7 +3,6 @@ import errno
 import io
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -179,6 +178,150 @@ class UserLayerTest(unittest.TestCase):
     self.assertEqual(json.loads((self.installed / "manifest.json").read_text())["version"], "2")
     self.assertNotIn("enable", self.log.read_text())
 
+  def test_unfinished_enable_retries_without_refetch_or_later_reenable(self):
+    with mock.patch.object(user, "wait_for_shell", return_value=False):
+      self.assertEqual(self.sync(self.first), 1)
+    self.assertEqual(user.load_state()["acme.dock"]["pending_shell"], "enable")
+    self.log.write_text("")
+    with mock.patch.object(user, "fetch", side_effect=AssertionError):
+      self.assertEqual(self.sync(self.first, assume_yes=False), 0)
+      self.assertEqual(self.sync(self.first, assume_yes=False), 0)
+    self.assertEqual(self.log.read_text().count("enable acme.dock"), 1)
+    self.assertNotIn("pending_shell", user.load_state()["acme.dock"])
+
+  def test_update_retries_a_failed_rescan_without_replacing_or_enabling(self):
+    self.assertEqual(self.sync(self.first), 0)
+    real = user.run_shell_call
+    def broken(cmd):
+      return subprocess.CompletedProcess(cmd, 1, "", "busy") if "rescanPlugins" in cmd else real(cmd)
+    with mock.patch.object(user, "run_shell_call", broken):
+      self.assertEqual(self.sync(self.second), 1)
+    self.assertEqual(user.load_state()["acme.dock"]["pending_shell"], "rescan")
+    self.log.write_text("")
+    with mock.patch.object(user, "fetch", side_effect=AssertionError): self.assertEqual(self.sync(self.second), 0)
+    self.assertIn("rescanPlugins", self.log.read_text())
+    self.assertNotIn("enable", self.log.read_text())
+
+  def test_missing_setup_fails_and_is_pending_until_it_succeeds(self):
+    path = self.recipe(self.first, 'setup = "setup"')
+    self.assertEqual(user.sync(path, assume_yes=True), 1)
+    self.assertEqual(user.load_state()["acme.dock"]["pending_setup"], "setup")
+    with mock.patch.object(user, "_plugin_script", return_value=Path("/usr/bin/true")):
+      self.assertEqual(user.sync(path), 0)
+    self.assertNotIn("pending_setup", user.load_state()["acme.dock"])
+    self.assertTrue(user.load_state()["acme.dock"]["setup_done"])
+    self.assertEqual(self.log.read_text().count("enable acme.dock"), 1)
+
+  def test_install_interrupted_before_final_record_is_reconciled_by_identity(self):
+    original = user.save_state
+    def crash(state):
+      if "checkout" in state["acme.dock"]: raise KeyboardInterrupt()
+      original(state)
+    with mock.patch.object(user, "save_state", crash), self.assertRaises(KeyboardInterrupt):
+      self.sync(self.first)
+    self.assertIn("installing", user.load_state()["acme.dock"])
+    with mock.patch.object(user, "fetch", side_effect=AssertionError): self.assertEqual(self.sync(self.first), 0)
+    self.assertNotIn("installing", user.load_state()["acme.dock"])
+    self.assertEqual(self.log.read_text().count("enable acme.dock"), 1)
+
+  def test_managed_with_local_edits_is_never_overwritten_or_removed(self):
+    self.sync(self.first)
+    personal = self.installed / "mine"
+    personal.write_text("my notes")
+    (self.installed / ".git/info/exclude").write_text("mine\n")
+    self.log.write_text("")
+    self.assertEqual(self.sync(self.second), 0)
+    self.assertEqual(user.remove(assume_yes=True), 0)
+    self.assertEqual(personal.read_text(), "my notes")
+    self.assertEqual(self.log.read_text(), "")
+
+  def test_changes_during_download_and_replaced_directories_are_preserved(self):
+    self.sync(self.first)
+    original = user.fetch
+    def edited(plugin):
+      (self.installed / "manifest.json").write_text("personal")
+      return original(plugin)
+    with mock.patch.object(user, "fetch", edited):
+      self.assertEqual(self.sync(self.second), 1)
+    self.assertEqual((self.installed / "manifest.json").read_text(), "personal")
+    other = self.installed.with_name("other")
+    self.installed.rename(other)
+    self.installed.symlink_to(other)
+    self.assertEqual(self.sync(self.second), 0)
+    self.assertEqual(user.remove(assume_yes=True), 0)
+    self.assertTrue(self.installed.is_symlink())
+
+  def test_updating_cannot_silently_change_the_repository(self):
+    self.sync(self.first)
+    path = self.recipe(self.second)
+    path.write_text(path.read_text().replace(str(self.repo), str(self.repo) + "-different"))
+    with mock.patch.object(user, "fetch", side_effect=AssertionError):
+      self.assertEqual(user.sync(path, assume_yes=True), 1)
+    self.assertEqual(git(self.installed, "rev-parse", "HEAD"), self.first)
+
+  def test_missing_teardown_preserves_plugin_and_reports_failure(self):
+    self.sync(self.first)
+    state = user.load_state()
+    state["acme.dock"]["teardown"] = "does-not-exist"
+    user.save_state(state)
+    self.assertEqual(user.remove(assume_yes=True), 1)
+    self.assertTrue(self.installed.exists())
+    self.assertEqual(user.load_state(), state)
+
+  def test_dry_run_legacy_state_does_not_even_create_a_lock_or_migrate_files(self):
+    directory = user.defaults_file().parent
+    directory.mkdir(parents=True)
+    before = b'{"test":{"theme":"Osaka","before_theme":"Nord"}}'
+    user.defaults_file().write_bytes(before)
+    Path(str(self.log) + ".theme").write_text("Osaka")
+    self.assertEqual(user.sync(self.theme_recipe("New"), dry_run=True), 0)
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out): self.assertEqual(user.remove(dry_run=True), 0)
+    self.assertIn("would restore theme Nord", out.getvalue())
+    self.assertEqual(list(directory.iterdir()), [user.defaults_file()])
+    self.assertEqual(user.defaults_file().read_bytes(), before)
+
+  def test_partial_bar_apply_and_retry_preserve_exact_undo(self):
+    path = self.write_recipe(self.BAR)
+    fake = Path(self.tmp.name) / "bin/omarchy-bar"
+    fake.write_text("#!/bin/bash\nexit 1\n")
+    self.assertEqual(user.sync(path), 1)
+    first = ["omarchy-plugin-disable", "omarchy.menu"]
+    self.assertEqual([entry["commands"] for entry in user.load_undo()], [[first]])
+    self.assertEqual(user.load_applied()["test"]["bar_done"], [user.command_key(first)])
+    fake.write_text("#!/bin/bash\n" + FAKES["omarchy-bar"] + "\n")
+    self.assertEqual(user.sync(path), 0)
+    self.assertEqual(len(user.load_undo()), 4)
+    self.assertEqual(self.log.read_text().count("disable omarchy.menu"), 1)
+
+  def test_skipped_bar_entries_have_no_undo(self):
+    path = self.write_recipe('[flavor]\nname = "test"\n[defaults.bar]\nremove = ["omarchy.missing"]\n')
+    self.assertEqual(user.sync(path), 0)
+    self.assertEqual(user.load_undo(), [])
+
+  def test_failed_settings_and_restores_are_reflected_in_exit_codes(self):
+    path = self.settings_recipe('[defaults]\nfont = "Custom"\n')
+    with mock.patch.object(user, "set_setting", side_effect=user.PluginError("busy")):
+      self.assertEqual(user.sync(path), 1)
+    self.assertEqual(user.sync(path), 0)
+    with mock.patch.object(user, "set_setting", side_effect=user.PluginError("busy")):
+      self.assertEqual(user.remove(), 1)
+      self.assertTrue(user.load_undo())
+    self.assertEqual(user.remove(), 0)
+    self.assertEqual(user.load_undo(), [])
+
+  def test_refresh_does_not_claim_success_for_an_unfinished_switch(self):
+    with mock.patch.object(user, "run", return_value=subprocess.CompletedProcess([], 0, "", "")), \
+         mock.patch.object(user, "_notify") as notify, mock.patch.object(user, "wait_for_shell", return_value=False), \
+         mock.patch.object(user, "sync") as sync:
+      self.assertEqual(user.refresh(), 1)
+      sync.assert_not_called()
+      self.assertIn("unavailable", notify.call_args.args[0])
+      with mock.patch.object(user, "wait_for_shell", return_value=True):
+        sync.return_value = 1
+        self.assertEqual(user.refresh(), 1)
+        self.assertIn("incomplete", notify.call_args.args[0])
+
   def test_a_plugin_the_user_removed_stays_removed(self):
     self.sync(self.first)
     subprocess.run(["rm", "-rf", str(self.installed)], check=True)
@@ -299,6 +442,32 @@ class UserLayerTest(unittest.TestCase):
     with contextlib.redirect_stdout(io.StringIO()):
       user.remove()
     self.assertEqual(theme.read_text().strip(), "Nord")
+
+  def test_a_failed_theme_restore_preserves_the_whole_chain_for_retry(self):
+    theme = Path(str(self.log) + ".theme")
+    theme.write_text("Nord")
+    self.assertEqual(user.sync(self.theme_recipe("A")), 0)
+    self.assertEqual(user.sync(self.write_recipe('[flavor]\nname = "b"\n[defaults]\ntheme = "B"')), 0)
+    with mock.patch.object(user, "_set_theme", side_effect=user.PluginError("busy")):
+      self.assertEqual(user.remove(), 1)
+    self.assertEqual(len(user.load_undo()), 2)
+    self.assertEqual(user.remove(), 0)
+    self.assertEqual(theme.read_text().strip(), "Nord")
+
+  def test_removing_a_flavor_preserves_a_user_edited_launcher(self):
+    path = self.settings_recipe('[defaults.apps]\nwebapps = [{ name = "Chat", url = "https://example.test", icon = "test.png" }]')
+    self.assertEqual(user.sync(path), 0)
+    launcher = self.home / ".local/share/applications/Chat.desktop"
+    launcher.write_text("my own launcher")
+    self.assertEqual(user.remove(), 0)
+    self.assertEqual(launcher.read_text(), "my own launcher")
+
+  def test_an_unreadable_ownership_file_cannot_be_silently_overwritten(self):
+    user.state_file().parent.mkdir(parents=True)
+    user.state_file().write_text("{")
+    with self.assertRaises(user.UmamiError): self.sync(self.first)
+    self.assertEqual(user.state_file().read_text(), "{")
+    self.assertFalse(self.installed.exists())
 
   def test_what_opens_a_file_type_is_set_and_put_back(self):
     share = Path(self.tmp.name) / "share"
@@ -709,6 +878,9 @@ class UserLayerTest(unittest.TestCase):
       user.sync(recipe_a, shell_timeout=1)
       user.sync(recipe_b, shell_timeout=1)
     self.assertEqual(Path(f"{self.log}.bg").read_text().strip(), str((dir_b / "b.png").resolve()))
+    with mock.patch.object(user, "set_setting", side_effect=user.PluginError("busy")):
+      self.assertEqual(user.remove(), 1)
+    self.assertEqual(len(user.load_undo()), 2)
     self.log.write_text("")
     with contextlib.redirect_stdout(io.StringIO()):
       user.remove()

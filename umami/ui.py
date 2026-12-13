@@ -1,5 +1,6 @@
 import contextlib, datetime, fcntl, json, os, re, shutil, stat, subprocess, sys, tempfile
 from pathlib import Path
+from .recipe import UmamiError
 
 SAYS = {"applied": "applied", "drift": "applied, but check it",
         "stale": "skipped, Omarchy changed what it edits", "failed": "failed, the recipe has a mistake"}
@@ -69,9 +70,15 @@ def read_json(path: Path, default=None):
   try: data = json.loads(path.read_text())
   except (OSError, ValueError): return default
   return data if default is None or isinstance(data, type(default)) else default
-def write_json(path: Path, data, unlink_empty: bool = False):
+def read_ledger(path: Path, default):
+  try: data = json.loads(path.read_text())
+  except FileNotFoundError: return default
+  except (OSError, ValueError) as error: raise UmamiError(f"Cannot read {path}. Restore the file before retrying. {error}") from error
+  if not isinstance(data, type(default)): raise UmamiError(f"Unexpected data in {path}. Restore the file before retrying.")
+  return data
+def write_json(path: Path, data, unlink_empty: bool = False, private: bool = False):
   if unlink_empty and not data: path.unlink(missing_ok=True)
-  else: write_atomic(path, json.dumps(data, indent=2, sort_keys=isinstance(data, dict)) + "\n")
+  else: write_atomic(path, json.dumps(data, indent=2, sort_keys=isinstance(data, dict)) + "\n", mode=0o600 if private else 0o644)
 def error(message: str):
   prefix = ("\n" if color_enabled(sys.stderr) else "") + style("Error:", "red", sys.stderr)
   print(f"{prefix} {message}", file=sys.stderr)

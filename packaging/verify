@@ -1,0 +1,47 @@
+#!/bin/bash
+# Check the installed layout and run this revision's tests against the extracted Python modules.
+set -euo pipefail
+
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+pkg=$(realpath -- "${1:?Usage: packaging/verify PACKAGE [python3.11 python3.12 ...]}")
+shift
+if ! (($#)); then set -- python3; fi
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+bsdtar -xf "$pkg" -C "$work"
+lib="$work/usr/lib/umami"
+read -r version revision < "$lib/BUILD"
+[[ $revision =~ ^[a-f0-9]{40}$ && $revision == "$(git -C "$root" rev-parse HEAD)" ]]
+[[ $(readlink "$work/usr/bin/umami") == /usr/lib/umami/bin/umami ]]
+[[ -x $lib/bin/umami ]]
+grep -qxF "pkgver = $version" "$work/.PKGINFO"
+grep -qxF 'pkgname = umami' "$work/.PKGINFO"
+cmp <(git -C "$root" show "$revision:LICENSE") "$work/usr/share/licenses/umami/LICENSE"
+git -C "$root" archive "$revision" tests umami examples bin system | bsdtar -xf - -C "$work"
+diff -ru "$work/umami" "$lib/umami"
+diff -ru "$work/examples" "$work/usr/share/umami/flavors"
+cmp "$work/bin/umami" "$lib/bin/umami"
+cmp "$work/system/90-umami.hook" "$work/usr/share/libalpm/hooks/90-umami.hook"
+cmp "$work/system/umami-login.desktop" "$work/etc/xdg/autostart/umami.desktop"
+for unit in umami-users.path umami-users.service; do
+  cmp "$work/system/$unit" "$work/usr/lib/systemd/system/$unit"
+done
+mv "$work/tests" "$lib/tests"
+ln -s "$work/usr/share/umami/flavors" "$lib/examples"
+if command -v namcap >/dev/null; then
+  namcap "$pkg" | tee "$work/namcap"
+  if grep -q ' E: ' "$work/namcap"; then exit 1; fi
+fi
+mkdir "$work/bin-test"
+for exe in "$@"; do
+  py=$(realpath -- "$(command -v "$exe")")
+  ln -sfn "$py" "$work/bin-test/python3"
+  printf 'Testing %s with %s\n' "$version" "$("$py" --version)"
+  [[ $(PATH="$work/bin-test:$PATH" "$lib/bin/umami" --version) == "umami $version (${revision:0:12})" ]]
+  (cd "$lib" && PATH="$work/bin-test:$PATH" "$py" -I -B -W error -m unittest discover -s tests -t .) > "$work/tests.log" 2>&1 || {
+    cat "$work/tests.log" >&2
+    exit 1
+  }
+  grep -E '^(Ran [0-9]+ tests|OK$)' "$work/tests.log"
+done
+sha256sum "$pkg"

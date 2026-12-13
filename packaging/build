@@ -24,6 +24,7 @@ sed -i -e "s/^pkgver=.*/pkgver=$ver/" -e "s/^_revision=.*/_revision=$revision/" 
   -e "s/^sha256sums=.*/sha256sums=('$digest')/" "$work/PKGBUILD"
 (
   cd "$work"
+  export PKGDEST="$work"
   makepkg --nodeps --noconfirm --cleanbuild >&2
   makepkg --packagelist > "$work/outputs"
 )

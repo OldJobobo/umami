@@ -7,6 +7,7 @@ _revision=unknown
 pkgrel=1
 pkgdesc="Flavors for Omarchy: a recipe of changes recomposed onto stock Omarchy on every update"
 arch=(any)
+options=(!debug !strip)
 url="https://github.com/OldJobobo/umami"
 license=(MIT)
 depends=(omarchy python git)

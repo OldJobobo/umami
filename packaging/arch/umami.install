@@ -19,12 +19,22 @@ _umami_clear_bytecode() {
   rmdir --ignore-fail-on-non-empty -- "$cache"
 }
 
+# Both stock and flavor selections carry the marker. Read the last path
+# assignment without sourcing a system configuration file as root.
+_umami_uses_tree() {
+  [[ -f $1 ]] && awk '
+    $0 == "# Written by umami" { owned = 1 }
+    /^[[:space:]]*(export[[:space:]]+)?OMARCHY_PATH=/ {
+      active = ($0 == "export OMARCHY_PATH=\"/var/lib/umami/tree\"")
+    }
+    END { exit !(owned && active) }
+  ' "$1"
+}
+
 pre_remove() {
   systemctl disable --now umami-users.path 2>/dev/null || true
-  # Point Omarchy back at stock before the compositor goes away.
-  if grep -q '^# Written by umami' /etc/omarchy.conf 2>/dev/null; then
+  if _umami_uses_tree /etc/omarchy.conf; then
     /usr/lib/umami/bin/umami disable
-    echo "Reboot to finish returning to stock Omarchy."
   fi
   pacman -Qql umami | _umami_clear_bytecode /usr/lib/umami/umami
 }

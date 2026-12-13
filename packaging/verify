@@ -29,6 +29,19 @@ cmp <(git -C "$root" show "$revision:packaging/arch/umami.install") "$work/.INST
 (
   # shellcheck source=/dev/null
   source "$work/.INSTALL"
+  conf="$work/omarchy.conf"
+  marker='# Written by umami'
+  tree='export OMARCHY_PATH="/var/lib/umami/tree"'
+  if _umami_uses_tree "$conf"; then exit 1; fi
+  printf '%s\n' "$tree" > "$conf"
+  if _umami_uses_tree "$conf"; then exit 1; fi
+  printf '%s\n' "$marker" 'export OMARCHY_PATH="/usr/share/omarchy"' > "$conf"
+  if _umami_uses_tree "$conf"; then exit 1; fi
+  printf '%s\n' "$marker" "$tree" 'export OMARCHY_PATH_TYPE="flavor"' > "$conf"
+  _umami_uses_tree "$conf"
+  printf '%s\n' 'OMARCHY_PATH=/opt/omarchy-dev' >> "$conf"
+  if _umami_uses_tree "$conf"; then exit 1; fi
+
   modules="$work/fixture"
   cache="$modules/__pycache__"
   mkdir -p "$cache"

@@ -406,7 +406,9 @@ sudo umami repair --dry-run --json
 - `plan`, `compose`, `check`, `explain` and `status` have both full JSON and a compact `--json --summary` form. `schema` identifies the format. A summary is for triage. Inspect the full report and diff before authorizing a switch.
 - `plan` reports declared packages separately from what is installed and missing. A custom `--source` leaves installed-package state unchecked. Removal candidates still need dependency checks and approval. `--against active` includes declaration changes as well as the actual tree comparison.
 - A composition report's `status` describes recipe changes. Check `issues` for compatibility edits and `unverified` for later checks. `status --json` separates the active report, last attempt, activation and user receipt. A refresh request can still be pending or running.
+- In `status --json --summary`, `active_issues` lists change IDs in the published tree. `blocking` and `fallback` describe the last attempt. `user_issues` lists actions awaiting attention in your account. These fields appear only when relevant.
 - A preview or collection check exits 0 when accepted, 1 for operational or recipe errors and 2 for a blocked composition or strict failure. User sync exits 1 on failed actions. Pending choices appear in JSON. Repair exits 2 if review is needed. The pacman hook reports handled failures through status and a notification, and returns 0 to pacman.
+- A reader such as `head` can stop reading early. Umami finishes the command and preserves its exit status. Closing the output pipe does not cancel a switch.
 
 ## How it works
 

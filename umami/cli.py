@@ -1,4 +1,4 @@
-import argparse, json, shlex, subprocess, sys, tempfile
+import argparse, contextlib, json, os, shlex, subprocess, sys, tempfile
 from pathlib import Path
 from . import build, review, system, ui
 from .compose import Composer
@@ -241,9 +241,34 @@ def main(argv=None) -> int:
   if getattr(args, "summary", False) and getattr(args, "diff", False): parser.error("--summary omits diffs. Use --json --diff for the full report.")
   try: return args.func(args)
   except (UmamiError, OSError, subprocess.SubprocessError) as error:
-    if isinstance(error, BrokenPipeError): return 0
     if getattr(args, "json", False): print(json.dumps({"schema": 1, "status": "error", "error": str(error)}))
     else: ui.error(str(error))
     return 1
   except KeyboardInterrupt: return 130
-if __name__ == "__main__": sys.exit(main())
+
+class _PipedOutput:
+  """Closing a reader early must not interrupt a switch or replace its exit code."""
+  def __init__(self, stream): self.stream = stream
+  def __getattr__(self, name): return getattr(self.stream, name)
+
+  def _discard(self):
+    # Python retries buffered output at shutdown, which would otherwise exit 120.
+    with open(os.devnull, "w") as sink: os.dup2(sink.fileno(), self.stream.fileno())
+
+  def write(self, text):
+    try: return self.stream.write(text)
+    except BrokenPipeError:
+      self._discard()
+      return len(text)
+
+  def flush(self):
+    try: self.stream.flush()
+    except BrokenPipeError: self._discard()
+
+def entrypoint():
+  if sys.stdout.isatty(): return main()
+  with contextlib.redirect_stdout(_PipedOutput(sys.stdout)):
+    try: return main()
+    finally: sys.stdout.flush()
+
+if __name__ == "__main__": sys.exit(entrypoint())

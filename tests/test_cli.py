@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -92,6 +93,43 @@ class OutputTest(Fixture):
       code = cli.main(list(argv))
     return code, out.getvalue()
 
+  def test_a_closed_output_pipe_preserves_success_errors_and_strict_failures(self):
+    self.recipe(BODY + """
+      [[transform]]
+      id = "optional"
+      type = "file.remove"
+      path = "missing-file"
+    """)
+    launcher = Path(cli.__file__).resolve().parents[1] / "bin/umami"
+    plan = ["plan", str(self.recipe_dir), "--source", str(self.source)]
+    # Close the reader before spawning. A small report can stay buffered until
+    # interpreter shutdown, while the line-oriented output fails on the first flush.
+    for args, expected in ((["--version"], 0), (plan, 0), ([*plan, "--json"], 0),
+                           (["plan", str(self.dest / "absent"), "--json"], 1),
+                           ([*plan, "--strict"], 2), ([*plan, "--strict", "--json"], 2)):
+      with self.subTest(args=args):
+        reader, writer = os.pipe()
+        os.close(reader)
+        with os.fdopen(writer, "wb") as pipe:
+          proc = subprocess.run([sys.executable, "-IS", str(launcher), *args], stdout=pipe, stderr=subprocess.PIPE, text=True)
+        self.assertEqual(proc.returncode, expected, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+
+  def test_status_summary_distinguishes_active_attempt_and_user_issues(self):
+    data = {"schema": 1, "scope": "machine_and_user", "this_session": str(system.TREE), "next_boot": str(system.STOCK),
+            "locks": [], "recovery": [], "base_changes": {}, "next": "umami explain /etc/umami/recipe.toml",
+            "report": report("stale", status="degraded", builtin=[{"id": "guard", "status": "stale"}]),
+            "last_attempt": {"status": "failed", "report": {"blocking": ["missing-test-binding"]}, "fallback": True},
+            "activation": {"status": "ok"}, "user": {"status": "pending", "issues": [{"action": "plugin approval"}]}}
+    with mock.patch.object(system, "status_data", return_value=data):
+      code, out = self.run_cli("status", "--json", "--summary")
+    self.assertEqual(code, 0)
+    result = json.loads(out)
+    self.assertEqual(result["active_issues"], ["t0", "guard"])
+    self.assertEqual(result["blocking"], ["missing-test-binding"])
+    self.assertTrue(result["fallback"])
+    self.assertEqual(result["user_issues"], ["plugin approval"])
+
   def test_plan_json_is_the_whole_report_and_nothing_else(self):
     self.recipe(BODY)
     code, out = self.run_cli("plan", str(self.recipe_dir / "recipe.toml"), "--source", str(self.source), "--json")
@@ -113,7 +151,7 @@ class OutputTest(Fixture):
     (state / "report.json").write_text(json.dumps(report("applied", composed_at="2026-11-18T16:48:37+00:00")))
     conf = state / "omarchy.conf"
     conf.write_text(f'export OMARCHY_PATH="{system.TREE}"\n')
-    with mock.patch.object(system, "REPORT", state / "report.json"), mock.patch.object(system, "OMARCHY_CONF", conf), \
+    with mock.patch.object(system, "STATE", state), mock.patch.object(system, "REPORT", state / "report.json"), mock.patch.object(system, "OMARCHY_CONF", conf), \
             mock.patch.dict(os.environ, {"OMARCHY_PATH": str(system.STOCK)}):
       code, out = self.run_cli("status", "--json")
       data = json.loads(out)
@@ -177,7 +215,7 @@ class OutputTest(Fixture):
     (state / "report.json").write_text(json.dumps(report("applied", composed_at="2026-11-18T16:48:37+00:00")))
     conf = state / "omarchy.conf"
     conf.write_text(f'export OMARCHY_PATH="{system.TREE}"\n')
-    with mock.patch.object(system, "REPORT", state / "report.json"), mock.patch.object(system, "OMARCHY_CONF", conf), \
+    with mock.patch.object(system, "STATE", state), mock.patch.object(system, "REPORT", state / "report.json"), mock.patch.object(system, "OMARCHY_CONF", conf), \
             mock.patch.dict(os.environ, {"OMARCHY_PATH": str(system.STOCK)}):
       code, out = self.run_cli("status")
       self.assertEqual(code, 0)
@@ -185,7 +223,8 @@ class OutputTest(Fixture):
       self.assertIn("Flavor:", out)
       self.assertIn("Active:", out)
       self.assertIn("stock Omarchy (this session) -> flavor (next boot)", out)
-      self.assertIn("Result: Everything applied.", out)
+      self.assertIn("Result: All recipe changes applied.", out)
+      self.assertNotIn("Everything applied.", out)
 
 
 if __name__ == "__main__":

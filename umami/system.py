@@ -711,6 +711,11 @@ def status(as_json: bool = False, summary: bool = False) -> int:
           "compatibility": (report or {}).get("compatibility"), "refresh": receipt.get("refresh"),
           "flavor": (report or {}).get("flavor"), "composition": (report or {}).get("status"), "operation_id": op.get("id"),
           "last_attempt": op.get("status"), "phase": op.get("phase"), "activation": active.get("status"), "user": receipt.get("status")}
+      if report and (issues := ui.problems(report) + ui.stale_builtins(report)):
+        data["active_issues"] = [item["id"] for item in issues]
+      if blocking := (op.get("report") or {}).get("blocking"): data["blocking"] = blocking
+      if "fallback" in op: data["fallback"] = op["fallback"]
+      if receipt.get("issues"): data["user_issues"] = [item["action"] for item in receipt["issues"]]
     print(json.dumps(data, indent=None if summary else 2, separators=(",", ":") if summary else None))
     return 0
   configured, session = data["next_boot"], data["this_session"] or ""

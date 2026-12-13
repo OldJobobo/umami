@@ -110,7 +110,7 @@ def verdict(report: dict, done: bool = False) -> str:
   if not report["transforms"]:
     has_other = any(report.get(k) for k in ("defaults", "locked", "plugins", "packages", "drops", "suites", "system"))
     return "Ready (no base-tree transforms)." if has_other else "Nothing to change."
-  if not (off := problems(report)): return "Everything applied." if done else "Everything applies."
+  if not (off := problems(report)): return "All recipe changes applied." if done else "Everything applies."
   skipped = sum(1 for item in off if item["status"] in ("stale", "failed"))
   parts = ([plural(skipped, "change") + " skipped"] if skipped else []) + ([plural(len(off) - skipped, "change") + " to check"] if len(off) > skipped else [])
   if stale_builtins(report): parts.append("compatibility warnings")

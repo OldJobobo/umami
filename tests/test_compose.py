@@ -1920,7 +1920,7 @@ class SystemLifecycleTest(unittest.TestCase):
       out = io.StringIO()
       with contextlib.redirect_stdout(out): self.system.status()
       self.assertIn("Base mismatch", out.getvalue())
-      self.assertNotIn("Everything applied.", out.getvalue())
+      self.assertNotIn("Result:", out.getvalue())
       self.assertEqual(self.system._recovery_plan()["next"], "sudo umami recompose")
       self.assertEqual(self.system.repair(dry_run=True), 2)
       self.assertEqual(self.system.repair(), 2)
@@ -1958,7 +1958,7 @@ class SystemLifecycleTest(unittest.TestCase):
       out = io.StringIO()
       with contextlib.redirect_stdout(out): self.system.status()
       self.assertIn("theme Nord", out.getvalue())
-      self.assertNotIn("Everything applied.", out.getvalue())
+      self.assertNotIn("Result:", out.getvalue())
 
   def test_disable_acquires_state_lock(self):
     entered = []
